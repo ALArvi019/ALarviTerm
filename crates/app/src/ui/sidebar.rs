@@ -44,9 +44,14 @@ struct SessionRow {
     extras: gtk::Box,
 }
 
+/// A partir de aquí un menú contextual se nota lento.
+const SLOW_MENU: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// Lo que un complemento pone en la fila de una sesión.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RowExtra {
+    /// Posición del complemento entre los cargados: fija el orden de sus columnas.
+    pub plugin: usize,
     pub badge: Option<String>,
     pub tone: Tone,
     pub timer_since: Option<i64>,
@@ -57,7 +62,14 @@ pub struct RowExtra {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowButton {
     pub label: String,
+    /// Texto corto que se enseña en lugar del icono.
+    pub text: Option<String>,
     pub icon: Option<String>,
+    /// Imagen propia del complemento, que manda sobre el icono del tema.
+    pub icon_file: Option<std::path::PathBuf>,
+    pub tone: Tone,
+    /// Columna del botón dentro de las de su complemento.
+    pub slot: String,
     /// Parámetro de la acción `win.plugin-action`.
     pub target: String,
 }
@@ -67,6 +79,8 @@ pub struct Sidebar {
     pub list: gtk::ListBox,
     menu: gtk::PopoverMenu,
     rows: RefCell<HashMap<String, SessionRow>>,
+    /// Puesto que los complementos dan a cada sesión dentro de su grupo.
+    ranks: RefCell<HashMap<String, i64>>,
     /// Señal de estado de cada grupo plegado, por su identificador.
     summaries: RefCell<HashMap<i64, GroupSummary>>,
     /// Sesiones visibles, en el orden en que aparecen.
@@ -75,10 +89,15 @@ pub struct Sidebar {
     search: gtk::SearchEntry,
     status: gtk::DropDown,
     search_toggle: gtk::ToggleButton,
+    /// Enlace discreto a las sesiones archivadas, con cuántas hay.
+    archived: gtk::Button,
     /// Texto de la lista vacía, que cita el atajo vigente.
     empty_hint: RefCell<String>,
     /// Cronómetros de los complementos a la vista, con su instante de inicio.
     timers: RefCell<Vec<(gtk::Label, i64)>>,
+    /// Lo último que se pintó de los complementos, para no rehacer las filas
+    /// cuando un refresco no trae nada nuevo. Vacío tras `rebuild`.
+    shown: RefCell<Option<HashMap<String, Vec<RowExtra>>>>,
 }
 
 /// Qué hace la ventana con lo que ocurre en el buscador.
@@ -148,6 +167,16 @@ impl Sidebar {
         root.append(&header);
         root.append(&search_bar);
         root.append(&scroller);
+        let archived = gtk::Button::new();
+        archived.add_css_class("flat");
+        archived.add_css_class("mt-archived-link");
+        archived.set_halign(gtk::Align::Start);
+        archived.set_margin_start(8);
+        archived.set_margin_bottom(4);
+        archived.set_action_name(Some("win.archived-sessions"));
+        archived.set_tooltip_text(Some("Sesiones archivadas: verlas y recuperarlas"));
+        archived.set_visible(false);
+        root.append(&archived);
 
         let menu = gtk::PopoverMenu::from_model(gio::MenuModel::NONE);
         // Cuelga del contenedor y no de la lista: vaciar una lista con un
@@ -167,14 +196,17 @@ impl Sidebar {
             list,
             menu,
             rows: RefCell::new(HashMap::new()),
+            ranks: RefCell::new(HashMap::new()),
             summaries: RefCell::new(HashMap::new()),
             order: RefCell::new(Vec::new()),
             search_bar,
             search,
             status,
             search_toggle,
+            archived,
             empty_hint: RefCell::new(String::new()),
             timers: RefCell::new(Vec::new()),
+            shown: RefCell::new(None),
         }
     }
 
@@ -284,6 +316,10 @@ impl Sidebar {
             signature.push_str(if filter.accepts(view, group, project) { ":+" } else { ":-" });
             // De ello depende el botón de arrancar o detener de su grupo.
             signature.push_str(if view.liveness.is_alive() { "a" } else { "d" });
+            // Y el orden dentro del grupo, del puesto que le den los complementos.
+            if let Some(rank) = self.ranks.borrow().get(&view.session.id) {
+                signature.push_str(&format!("o{rank}"));
+            }
             signature.push(';');
         }
         for project in &snapshot.projects {
@@ -301,7 +337,14 @@ impl Sidebar {
     /// Reconstruye la lista entera. Solo hace falta cuando cambia la
     /// estructura (altas, bajas, renombrados, movimientos, plegados).
     pub fn rebuild(&self, snapshot: &Snapshot, selected: Option<&str>, ungrouped_collapsed: bool) {
+        let archived = snapshot.sessions.iter().filter(|v| v.session.archived).count();
+        self.archived.set_visible(archived > 0);
+        self.archived.set_label(&match archived {
+            1 => "1 archivada".to_string(),
+            n => format!("{n} archivadas"),
+        });
         self.list.remove_all();
+        self.shown.borrow_mut().take();
         let mut rows = HashMap::new();
         let mut order = Vec::new();
         let mut summaries = HashMap::new();
@@ -312,8 +355,12 @@ impl Sidebar {
         let accepts =
             |view: &SessionView| filter.accepts(view, group_name(snapshot, view), project_name(snapshot, view));
 
+        // Dentro de cada grupo van primero las encendidas y debajo las
+        // apagadas. Cada tanda sigue el puesto que den los complementos y,
+        // a igualdad, su orden de siempre.
+        let ranks = self.ranks.borrow().clone();
         let mut add_sessions = |sessions: &mut dyn Iterator<Item = &SessionView>| {
-            for view in sessions {
+            for view in in_order(sessions, &ranks) {
                 let entry = session_row(view, project_of(snapshot, view), now);
                 self.list.append(&entry.row);
                 order.push(view.session.id.clone());
@@ -438,50 +485,73 @@ impl Sidebar {
         self.update_summaries(snapshot);
     }
 
+    /// Guarda el puesto que los complementos dan a cada sesión. Devuelve si
+    /// ha cambiado, que es cuando hay que reconstruir la lista.
+    pub fn set_ranks(&self, ranks: HashMap<String, i64>) -> bool {
+        if *self.ranks.borrow() == ranks {
+            return false;
+        }
+        *self.ranks.borrow_mut() = ranks;
+        true
+    }
+
     /// Pone en cada fila lo que los complementos dicen de su sesión. Hay que
     /// llamarlo también tras `rebuild`, que crea las filas vacías.
     pub fn set_extras(&self, extras: &HashMap<String, Vec<RowExtra>>) {
+        // Casi todos los refrescos repiten lo que ya hay a la vista.
+        if self.shown.borrow().as_ref() == Some(extras) {
+            return;
+        }
+        *self.shown.borrow_mut() = Some(extras.clone());
         let now = alarviterm_core::now_unix();
         let mut timers = Vec::new();
-        for (id, entry) in self.rows.borrow().iter() {
+        let rows = self.rows.borrow();
+        // Solo cuentan las filas a la vista: una sesión filtrada no reserva sitio.
+        let columns = extra_columns(rows.keys().filter_map(|id| extras.get(id)).flatten());
+        // Cada columna mide lo mismo en todas las filas: así cada dato cae
+        // siempre en el mismo sitio, y la que no lo tiene deja el hueco.
+        let groups: Vec<gtk::SizeGroup> =
+            columns.iter().map(|_| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal)).collect();
+        for (id, entry) in rows.iter() {
             while let Some(child) = entry.extras.first_child() {
                 entry.extras.remove(&child);
             }
-            for extra in extras.get(id).map(Vec::as_slice).unwrap_or_default() {
-                if let Some(text) = &extra.badge {
-                    let badge = gtk::Label::new(Some(text));
-                    badge.add_css_class("mt-plugin-badge");
-                    if let Some(class) = tone_class(extra.tone) {
-                        badge.add_css_class(class);
+            let mine = extras.get(id).map(Vec::as_slice).unwrap_or_default();
+            for (column, group) in columns.iter().zip(&groups) {
+                let extra = mine.iter().find(|extra| extra.plugin == column.plugin);
+                let cell: gtk::Widget = match (&column.kind, extra) {
+                    (ColumnKind::Badge, Some(RowExtra { badge: Some(text), tone, tooltip, .. })) => {
+                        let badge = gtk::Label::new(Some(text));
+                        badge.add_css_class("mt-plugin-badge");
+                        if let Some(class) = tone_class(*tone) {
+                            badge.add_css_class(class);
+                        }
+                        badge.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        badge.set_max_width_chars(12);
+                        badge.set_tooltip_text(tooltip.as_deref());
+                        badge.upcast()
                     }
-                    badge.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                    badge.set_max_width_chars(12);
-                    badge.set_tooltip_text(extra.tooltip.as_deref());
-                    entry.extras.append(&badge);
-                }
-                for button in &extra.buttons {
-                    let widget = match &button.icon {
-                        Some(icon) => gtk::Button::from_icon_name(icon),
-                        None => gtk::Button::with_label(&button.label),
-                    };
-                    widget.add_css_class("flat");
-                    widget.add_css_class("mt-plugin-button");
-                    widget.set_valign(gtk::Align::Center);
-                    widget.set_focus_on_click(false);
-                    widget.set_tooltip_text(Some(&button.label));
-                    widget.set_action_name(Some("win.plugin-action"));
-                    widget.set_action_target_value(Some(&button.target.to_variant()));
-                    entry.extras.append(&widget);
-                }
-                if let Some(since) = extra.timer_since {
-                    let timer = gtk::Label::new(Some(&plugins::timer_text(since, now)));
-                    timer.add_css_class("mt-plugin-timer");
-                    timer.set_tooltip_text(extra.tooltip.as_deref());
-                    entry.extras.append(&timer);
-                    timers.push((timer, since));
-                }
+                    (ColumnKind::Timer, Some(RowExtra { timer_since: Some(since), tooltip, .. })) => {
+                        let timer = gtk::Label::new(Some(&plugins::timer_text(*since, now)));
+                        timer.add_css_class("mt-plugin-timer");
+                        timer.set_xalign(1.0);
+                        timer.set_tooltip_text(tooltip.as_deref());
+                        timers.push((timer.clone(), *since));
+                        timer.upcast()
+                    }
+                    (ColumnKind::Button(slot), Some(extra)) => {
+                        match extra.buttons.iter().find(|button| button.slot == *slot) {
+                            Some(button) => plugin_button(button).upcast(),
+                            None => gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast(),
+                        }
+                    }
+                    _ => gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast(),
+                };
+                cell.set_valign(gtk::Align::Center);
+                group.add_widget(&cell);
+                entry.extras.append(&cell);
             }
-            entry.extras.set_visible(entry.extras.first_child().is_some());
+            entry.extras.set_visible(!columns.is_empty());
         }
         *self.timers.borrow_mut() = timers;
     }
@@ -510,8 +580,31 @@ impl Sidebar {
         self.list.row_at_y(y as i32).and_then(|row| row_target(&row))
     }
 
+    /// Abre un menú bajo lo que los complementos ponen en la fila de una
+    /// sesión. Si la fila no está a la vista, arriba de la barra.
+    pub fn show_menu_for(&self, session: &str, model: &gio::Menu) {
+        let area = self
+            .rows
+            .borrow()
+            .get(session)
+            .and_then(|entry| entry.extras.compute_bounds(&self.root))
+            .map(|bounds| {
+                gtk::gdk::Rectangle::new(
+                    bounds.x() as i32,
+                    bounds.y() as i32,
+                    bounds.width().max(1.0) as i32,
+                    bounds.height().max(1.0) as i32,
+                )
+            })
+            .unwrap_or_else(|| gtk::gdk::Rectangle::new(24, 48, 1, 1));
+        self.menu.set_menu_model(Some(model));
+        self.menu.set_pointing_to(Some(&area));
+        self.menu.popup();
+    }
+
     /// Abre el menú contextual en un punto dado en coordenadas de la lista.
-    pub fn show_menu(&self, model: &gio::Menu, x: f64, y: f64) {
+    /// `started` es el momento del clic que lo pidió.
+    pub fn show_menu(&self, model: &gio::Menu, x: f64, y: f64, started: std::time::Instant) {
         let (x, y) = self
             .list
             .compute_point(&self.root, &gtk::graphene::Point::new(x as f32, y as f32))
@@ -520,7 +613,26 @@ impl Sidebar {
         self.menu.set_menu_model(Some(model));
         self.menu
             .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let built = started.elapsed();
         self.menu.popup();
+        // Un menú que tarda en verse se anota, con el reparto del tiempo:
+        // montarlo, pedir que se abra y que llegue a pintarse.
+        let asked = started.elapsed();
+        self.menu.add_tick_callback(move |menu, _| {
+            if !menu.is_mapped() {
+                return glib::ControlFlow::Continue;
+            }
+            let shown = started.elapsed();
+            if shown > SLOW_MENU {
+                log::warn!(
+                    "menú contextual lento: {} ms en montarlo, {} ms en abrirlo, {} ms hasta pintarse",
+                    built.as_millis(),
+                    (asked - built).as_millis(),
+                    (shown - asked).as_millis()
+                );
+            }
+            glib::ControlFlow::Break
+        });
     }
 }
 
@@ -576,8 +688,12 @@ fn group_row(
         }
         button.set_valign(gtk::Align::Center);
         button.set_tooltip_text(Some(tooltip));
-        button.set_action_name(Some(action));
-        button.set_action_target_value(Some(&group.to_string().to_variant()));
+        // Como los botones de los complementos: la lista se rehace a menudo
+        // y no conviene atar cada botón a su acción.
+        let target = group.to_string().to_variant();
+        button.connect_clicked(move |button| {
+            let _ = button.activate_action(action, Some(&target));
+        });
         content.append(&button);
     }
     content.append(&counter);
@@ -610,7 +726,7 @@ fn session_row(view: &SessionView, project: Option<&Project>, now: i64) -> Sessi
     let detail = gtk::Label::new(None);
     detail.add_css_class("mt-session-detail");
     detail.set_xalign(0.0);
-    detail.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
     name.set_hexpand(true);
     let title = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -619,19 +735,24 @@ fn session_row(view: &SessionView, project: Option<&Project>, now: i64) -> Sessi
         title.append(&super::projects::chip(project));
     }
 
-    let texts = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    texts.set_hexpand(true);
-    texts.append(&title);
-    texts.append(&detail);
-
+    // Lo que ponen los complementos va en la segunda línea, a la derecha del
+    // estado: así el nombre dispone de todo el ancho de la fila.
     let extras = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     extras.set_valign(gtk::Align::Center);
     extras.set_visible(false);
+    detail.set_hexpand(true);
+    let second = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    second.append(&detail);
+    second.append(&extras);
+
+    let texts = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    texts.set_hexpand(true);
+    texts.append(&title);
+    texts.append(&second);
 
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     content.append(&dot);
     content.append(&texts);
-    content.append(&extras);
 
     let row = gtk::ListBoxRow::new();
     row.set_widget_name(&format!("s:{}", view.session.id));
@@ -673,12 +794,113 @@ fn apply_status(entry: &SessionRow, view: &SessionView, now: i64) {
     entry.dot.set_tooltip_text(Some(&info.tooltip));
 }
 
+/// Qué lleva una columna de datos de complemento.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ColumnKind {
+    /// Botón de las acciones que comparten este nombre de columna.
+    Button(String),
+    Timer,
+    Badge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtraColumn {
+    plugin: usize,
+    kind: ColumnKind,
+}
+
+/// Las sesiones encendidas delante y las apagadas detrás. Dentro de cada
+/// tanda, por el puesto que les den los complementos, con las que no tienen
+/// ninguno al final, y a igualdad en el orden en que venían.
+fn in_order<'a>(
+    sessions: &mut dyn Iterator<Item = &'a SessionView>,
+    ranks: &HashMap<String, i64>,
+) -> Vec<&'a SessionView> {
+    let mut sorted: Vec<&SessionView> = sessions.collect();
+    sorted.sort_by_key(|view| (!view.liveness.is_alive(), ranks.get(&view.session.id).copied().unwrap_or(i64::MAX)));
+    sorted
+}
+
+/// Columnas que hacen falta para enseñar lo que los complementos dicen de
+/// todas las sesiones: por complemento, sus botones, su cronómetro y su
+/// etiqueta. Un botón va tanto más a la derecha cuanto más tarde llega a
+/// aparecer en alguna fila, así el que no siempre está no descoloca al resto.
+fn extra_columns<'a>(extras: impl Iterator<Item = &'a RowExtra>) -> Vec<ExtraColumn> {
+    #[derive(Default)]
+    struct Seen {
+        slots: Vec<(String, usize)>,
+        timer: bool,
+        badge: bool,
+    }
+    let mut seen: std::collections::BTreeMap<usize, Seen> = std::collections::BTreeMap::new();
+    for extra in extras {
+        let plugin = seen.entry(extra.plugin).or_default();
+        plugin.timer |= extra.timer_since.is_some();
+        plugin.badge |= extra.badge.is_some();
+        for (position, button) in extra.buttons.iter().enumerate() {
+            match plugin.slots.iter_mut().find(|(slot, _)| *slot == button.slot) {
+                Some((_, last)) => *last = (*last).max(position),
+                None => plugin.slots.push((button.slot.clone(), position)),
+            }
+        }
+    }
+    let mut columns = Vec::new();
+    for (plugin, mut found) in seen {
+        found.slots.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let kinds = found
+            .slots
+            .into_iter()
+            .map(|(slot, _)| ColumnKind::Button(slot))
+            .chain(found.timer.then_some(ColumnKind::Timer))
+            .chain(found.badge.then_some(ColumnKind::Badge));
+        columns.extend(kinds.map(|kind| ExtraColumn { plugin, kind }));
+    }
+    columns
+}
+
+fn plugin_button(button: &RowButton) -> gtk::Button {
+    let widget = match (&button.text, &button.icon_file, &button.icon) {
+        (Some(text), _, _) => {
+            let widget = gtk::Button::with_label(&text.to_uppercase());
+            widget.add_css_class("mt-plugin-text");
+            widget.set_halign(gtk::Align::Start);
+            widget
+        }
+        (None, Some(file), _) => {
+            let image = gtk::Image::from_file(file);
+            image.set_pixel_size(14);
+            let widget = gtk::Button::new();
+            widget.set_child(Some(&image));
+            widget
+        }
+        (None, None, Some(icon)) => gtk::Button::from_icon_name(icon),
+        (None, None, None) => gtk::Button::with_label(&button.label),
+    };
+    widget.add_css_class("flat");
+    widget.add_css_class("mt-plugin-button");
+    if let Some(class) = tone_class(button.tone) {
+        widget.add_css_class(class);
+    }
+    widget.set_focus_on_click(false);
+    widget.set_tooltip_text(Some(&button.label));
+    // La acción se lanza al pulsar en vez de atarla al botón: estos botones
+    // se rehacen a menudo, y cada botón atado a una acción deja un observador
+    // en la ventana que encarece montar cualquier menú.
+    let target = button.target.to_variant();
+    widget.connect_clicked(move |widget| {
+        let _ = widget.activate_action("win.plugin-action", Some(&target));
+    });
+    widget
+}
+
 fn tone_class(tone: Tone) -> Option<&'static str> {
     match tone {
         Tone::Normal => None,
         Tone::Ok => Some("t-ok"),
         Tone::Warn => Some("t-warn"),
         Tone::Muted => Some("t-muted"),
+        Tone::Danger => Some("t-danger"),
+        Tone::Info => Some("t-info"),
     }
 }
 
@@ -707,3 +929,47 @@ pub fn plain_item(label: &str, action: &str) -> gio::MenuItem {
     gio::MenuItem::new(Some(label), Some(action))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn button(slot: &str) -> RowButton {
+        RowButton {
+            label: slot.into(),
+            text: None,
+            icon: None,
+            icon_file: None,
+            tone: Tone::Normal,
+            slot: slot.into(),
+            target: String::new(),
+        }
+    }
+
+    #[test]
+    fn every_row_shares_the_same_columns() {
+        // Una sesión con ticket y tarea en marcha, otra sin ticket y parada,
+        // y otra que solo tiene lista de tareas, de otro complemento.
+        let running = RowExtra {
+            plugin: 0,
+            timer_since: Some(10),
+            buttons: vec![button("ticket"), button("marcha")],
+            ..RowExtra::default()
+        };
+        let stopped = RowExtra { plugin: 0, buttons: vec![button("marcha"), button("mas")], ..RowExtra::default() };
+        let listed = RowExtra { plugin: 1, badge: Some("3/10".into()), ..RowExtra::default() };
+        let columns = extra_columns([&listed, &stopped, &running].into_iter());
+        let seen: Vec<(usize, ColumnKind)> = columns.into_iter().map(|c| (c.plugin, c.kind)).collect();
+        assert_eq!(
+            seen,
+            vec![
+                (0, ColumnKind::Button("ticket".into())),
+                (0, ColumnKind::Button("marcha".into())),
+                (0, ColumnKind::Button("mas".into())),
+                (0, ColumnKind::Timer),
+                (1, ColumnKind::Badge),
+            ]
+        );
+        assert!(extra_columns(std::iter::empty()).is_empty());
+    }
+}

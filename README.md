@@ -102,6 +102,7 @@ Atajos de fábrica:
 * `Ctrl+Mayús+H`: continuar una conversación de Claude Code que ya existe, como sesión suelta.
 * `Ctrl+Mayús+T`: terminal nuevo, en una pestaña, en el directorio de la sesión actual.
 * `Ctrl+Mayús+O`: lo mismo, pero en un panel nuevo al lado, con la pantalla dividida.
+* `Ctrl` y `+`, `Ctrl` y `-`: ampliar y reducir el texto de los terminales. `Ctrl+0` lo devuelve a su tamaño. Se recuerda entre arranques.
 * `Ctrl+Mayús+B`: mostrar u ocultar la barra lateral.
 * `Ctrl+Mayús+F`: buscar y filtrar sesiones en la barra lateral.
 * `Ctrl+Tab` y `Ctrl+Mayús+Tab`: sesión siguiente y anterior.
@@ -167,6 +168,8 @@ Las conversaciones de Claude Code que tienes abiertas o guardadas fuera de ALarv
 
 Para continuar una conversación sin proyecto, `Ctrl+Mayús+H` o "Continuar una conversación" en el menú principal enseñan las 80 más recientes de cualquier carpeta, cada una con su carpeta y su antigüedad. Las que no tienen nombre salen con el principio de lo primero que pediste. La que elijas se abre como sesión suelta, en su carpeta y con su historial.
 
+Al crear una sesión de Claude Code, si en esa carpeta ya hay una con el mismo nombre, ALarviTerm pregunta antes de duplicarla. Si es una conversación guardada, ofrece continuarla con su historial o crear una nueva. Si ya es una sesión de ALarviTerm, ofrece ir a ella. Las mayúsculas no cuentan al comparar.
+
 Una conversación que otro terminal tiene abierta aparece desactivada. Ciérrala allí antes, porque dos procesos escribiendo en la misma conversación la estropean.
 
 ### Grupos plegados
@@ -191,6 +194,8 @@ La columna izquierda tiene dos pestañas: Sesiones y Código. La de código reú
 `Ctrl+Mayús+K`, la entrada "Control de código fuente" del menú de una sesión, o un clic en la rama del pie llevan a la pestaña con el repositorio de esa sesión desplegado y su primer cambio abierto. Los cambios se releen al entrar en la pestaña, cada pocos segundos mientras está a la vista, al guardar y con su botón de refrescar.
 
 El clic derecho sobre un árbol de trabajo añadido con `git worktree` ofrece eliminarlo. Pide confirmación dos veces: la primera dice qué carpeta es, cuántos cambios sin confirmar tiene y qué sesiones trabajan en ella, y la segunda lo que se pierde. Borra la carpeta y conserva la rama. El árbol principal de un repositorio no se puede eliminar desde aquí.
+
+El clic derecho en cualquier sitio vacío de la pestaña ofrece añadir una carpeta, para ver los cambios de un repositorio en el que no tienes ningún proyecto ni sesión. La carpeta tiene que estar dentro de un repositorio de git, y si no lo está se avisa y no se añade. Queda guardada entre arranques, y el clic derecho sobre ella ofrece quitarla de la lista, que no toca nada en disco.
 
 No confirma, no prepara ni descarta cambios: para eso sigue estando git o la propia sesión. Los ficheros binarios y los de más de 2 MB no se abren.
 
@@ -222,7 +227,7 @@ El token conviene obtenerlo en el comando de inicio, de un fichero o de un gesto
 ![Ajustes, página de terminal](docs/captura-ajustes.png)
 
 * **Tema**: oscuro, claro o el del sistema.
-* **Orden de las sesiones** dentro de cada grupo: manual, por actividad reciente, por nombre o por fecha de creación. Arrastrar solo reordena con el orden manual.
+* **Orden de las sesiones** dentro de cada grupo: manual, por actividad reciente, por nombre o por fecha de creación. Arrastrar solo reordena con el orden manual. Sea cual sea el orden, las apagadas van siempre debajo de las encendidas de su grupo, y cada tanda conserva el orden elegido. Un complemento puede además ordenar cada tanda con un criterio propio, por ejemplo el estado de una tarea, y entonces el orden elegido solo desempata.
 * **Pie de la ventana**: mostrar u ocultar la rama de git, el modelo y el consumo.
 * **Notificaciones**: avisar o no cuando una sesión pide permiso y cuando termina su turno.
 * **Perfiles de terminal**: fuente, colores, forma del cursor y parpadeo. Hay cuatro juegos de colores, además del que sigue al tema. Un perfil es el predeterminado y cada sesión puede elegir otro desde su menú. Los cambios se ven en los terminales abiertos.
@@ -231,7 +236,14 @@ El token conviene obtenerlo en el comando de inicio, de un fichero o de un gesto
 
 ### Archivar sesiones
 
-Archivar, en el menú de una sesión o en la paleta, la quita de la lista sin tocar su proceso. Las archivadas se ven con el filtro Archivadas del buscador, y desde ahí se desarchivan o se abren.
+Archivar, en el menú de una sesión o en la paleta, apaga la sesión y la quita de la lista. No borra nada: su conversación sigue en disco. El aviso que sale al archivar trae un botón para deshacerlo.
+
+* **Recuperar**: al pie de la barra lateral, un enlace discreto dice cuántas archivadas hay. Abre la lista, con buscador, y las que marques vuelven apagadas. Al encenderlas continúan su conversación. También está en el menú principal y en la paleta.
+* **Limpieza en bloque**: "Archivar las sesiones inactivas…", en el menú principal, en el de un grupo o en la paleta para un proyecto, enseña las sesiones apagadas con su último uso, de la más antigua a la más reciente. Salen marcadas las que superan el plazo, o las de más de 30 días si no hay plazo.
+* **Archivado automático**: en Ajustes se fija un plazo en días, y cada proyecto puede tener el suyo. Una sesión apagada que lleva ese tiempo sin uso se archiva sola. Una encendida nunca. Viene desactivado. Cuando actúa deja un aviso fijo con el botón de deshacer.
+* **Nombre repetido**: si creas una sesión con el nombre de una archivada de esa carpeta, ofrece recuperarla.
+
+Claude Code borra por su cuenta las conversaciones sin uso pasado el plazo de su ajuste `cleanupPeriodDays`, 30 días si no lo has cambiado. Una sesión archivada más tiempo se recupera, pero empieza de cero. Ajustes y la lista de archivadas dicen qué plazo tienes.
 
 ## Estados
 

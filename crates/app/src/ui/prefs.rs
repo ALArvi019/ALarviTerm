@@ -122,6 +122,27 @@ pub fn show(
         });
     }
     sessions.add(&sort);
+    let archive = adw::SpinRow::with_range(0.0, f64::from(settings::MAX_ARCHIVE_DAYS), 1.0);
+    archive.set_title("Archivar las sesiones apagadas tras estos días sin uso");
+    let keeps = alarviterm_core::limits::claude_config_dir()
+        .map(|dir| alarviterm_core::claude::conversations::cleanup_days(&dir));
+    archive.set_subtitle(&match keeps {
+        Some(days) => format!(
+            "Cero: nunca. Cada proyecto puede fijar su plazo. Archivar apaga la sesión y la quita de la \
+             lista, sin borrar nada. Claude Code conserva las conversaciones sin uso {days} días \
+             (su ajuste cleanupPeriodDays): pasado ese tiempo no queda historial que continuar."
+        ),
+        None => "Cero: nunca. Cada proyecto puede fijar su plazo. Archivar no borra nada.".to_string(),
+    });
+    archive.set_value(f64::from(current.archive_days));
+    {
+        let prefs = prefs.clone();
+        archive.connect_value_notify(move |row| {
+            let days = row.value() as u32;
+            prefs.change(|s| s.archive_days = days);
+        });
+    }
+    sessions.add(&archive);
     general.add(&sessions);
 
     let footer = adw::PreferencesGroup::builder()

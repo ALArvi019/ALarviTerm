@@ -97,6 +97,16 @@ pub const ACTIONS: &[ActionDef] = &[
         &[("Ctrl+Shift+O", true)],
     ),
     action("new-group", "Nuevo grupo", Category::Sessions, &[]),
+    action("archive-idle", "Archivar las sesiones inactivas", Category::Sessions, &[]),
+    action("archived-sessions", "Sesiones archivadas: ver y recuperar", Category::Sessions, &[]),
+    action(
+        "zoom-in",
+        "Ampliar el texto de los terminales",
+        Category::View,
+        &[("Ctrl++", true), ("Ctrl+Shift++", true)],
+    ),
+    action("zoom-out", "Reducir el texto de los terminales", Category::View, &[("Ctrl+minus", true)]),
+    action("zoom-reset", "Texto de los terminales a su tamaño normal", Category::View, &[("Ctrl+0", true)]),
     action("next-session", "Sesión siguiente", Category::Sessions, &[("Ctrl+Tab", true)]),
     action("previous-session", "Sesión anterior", Category::Sessions, &[("Ctrl+Shift+Tab", true)]),
     action("next-attention", "Ir a la siguiente sesión que te espera", Category::Sessions, &[("Ctrl+Shift+A", true)]),
@@ -179,6 +189,10 @@ fn normalize_key(name: &str) -> Option<String> {
         "Esc" => "Escape".to_string(),
         "PageDown" => "Page_Down".to_string(),
         "PageUp" => "Page_Up".to_string(),
+        // El teclado numérico vale igual que las teclas de arriba.
+        "KP_Add" => "plus".to_string(),
+        "KP_Subtract" => "minus".to_string(),
+        "KP_0" => "0".to_string(),
         other if other.chars().count() == 1 => other.to_lowercase(),
         other => other.to_string(),
     };
@@ -246,16 +260,18 @@ impl KeyCombo {
     ///
     /// Los programas de terminal reciben Ctrl+letra, Alt+tecla, las teclas de
     /// función y Ctrl+flecha, así que quitárselos rompe el shell o Claude
-    /// Code. Ctrl+Mayús, Super, Ctrl+Tab, Ctrl+número, Ctrl+coma y Ctrl+RePág
-    /// o AvPág no los usa casi nadie dentro del terminal.
+    /// Code. Ctrl+Mayús, Super, Ctrl+Tab, Ctrl+número, Ctrl+coma, Ctrl+más,
+    /// Ctrl+menos y Ctrl+RePág o AvPág no los usa casi nadie dentro del terminal.
     pub fn safe_in_terminal(&self) -> bool {
         if self.logo || (self.ctrl && self.shift) {
             return true;
         }
         if self.ctrl && !self.alt {
             let digit = self.key.len() == 1 && self.key.chars().all(|c| c.is_ascii_digit());
-            // Ctrl+coma no tiene código de control: un terminal no lo recibe.
-            return digit || matches!(self.key.as_str(), "Tab" | "Page_Down" | "Page_Up" | "comma");
+            // Ctrl+coma y Ctrl+más no tienen código de control: un terminal no los
+            // recibe. Ctrl+menos sí lo tiene, pero casi nadie lo usa y es la
+            // pareja natural del zoom.
+            return digit || matches!(self.key.as_str(), "Tab" | "Page_Down" | "Page_Up" | "comma" | "plus" | "minus");
         }
         false
     }

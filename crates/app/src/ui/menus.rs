@@ -11,6 +11,31 @@ use gtk::{gdk, gio, glib};
 /// colgado de un widget que desaparece tumba la aplicación.
 pub fn popup(near: &impl IsA<gtk::Widget>, menu: &gio::Menu) {
     let near = near.as_ref();
+    let Some(anchor) = anchor_of(near) else { return };
+    let area = near.compute_bounds(&anchor).map(|bounds| {
+        gdk::Rectangle::new(
+            bounds.x() as i32,
+            bounds.y() as i32,
+            bounds.width().max(1.0) as i32,
+            bounds.height().max(1.0) as i32,
+        )
+    });
+    show(&anchor, area, menu);
+}
+
+/// Abre un menú contextual en un punto de `near`, para los clics que no caen
+/// sobre ninguna fila.
+pub fn popup_at(near: &impl IsA<gtk::Widget>, x: f64, y: f64, menu: &gio::Menu) {
+    let near = near.as_ref();
+    let Some(anchor) = anchor_of(near) else { return };
+    let area = near
+        .compute_point(&anchor, &gtk::graphene::Point::new(x as f32, y as f32))
+        .map(|point| gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1));
+    show(&anchor, area, menu);
+}
+
+/// El contenedor más alto de la ventana que contiene a `near`.
+fn anchor_of(near: &gtk::Widget) -> Option<gtk::Widget> {
     let mut anchor: Option<gtk::Widget> = None;
     let mut current = near.parent();
     while let Some(widget) = current {
@@ -19,18 +44,16 @@ pub fn popup(near: &impl IsA<gtk::Widget>, menu: &gio::Menu) {
         }
         current = widget.parent();
     }
-    let Some(anchor) = anchor else { return };
+    anchor
+}
+
+fn show(anchor: &gtk::Widget, area: Option<gdk::Rectangle>, menu: &gio::Menu) {
     let popover = gtk::PopoverMenu::from_model(Some(menu));
-    popover.set_parent(&anchor);
+    popover.set_parent(anchor);
     popover.set_has_arrow(false);
     popover.set_position(gtk::PositionType::Bottom);
-    if let Some(bounds) = near.compute_bounds(&anchor) {
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(
-            bounds.x() as i32,
-            bounds.y() as i32,
-            bounds.width().max(1.0) as i32,
-            bounds.height().max(1.0) as i32,
-        )));
+    if area.is_some() {
+        popover.set_pointing_to(area.as_ref());
     }
     popover.connect_closed(|popover| {
         let popover = popover.clone();

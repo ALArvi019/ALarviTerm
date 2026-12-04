@@ -42,6 +42,32 @@ pub fn confirm(
     dialog.upcast()
 }
 
+/// Pregunta con varias salidas. `on_choice` recibe la posición de la elegida.
+/// La primera es la propuesta. Cancelar no llama a nada.
+pub fn choose(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    body: &str,
+    options: &[&str],
+    on_choice: impl Fn(usize) + 'static,
+) -> adw::Dialog {
+    let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+    dialog.add_response(CANCEL, "Cancelar");
+    for (index, label) in options.iter().enumerate() {
+        dialog.add_response(&index.to_string(), label);
+    }
+    dialog.set_close_response(CANCEL);
+    dialog.set_default_response(Some("0"));
+    dialog.set_response_appearance("0", adw::ResponseAppearance::Suggested);
+    dialog.connect_response(None, move |_, response| {
+        if let Ok(index) = response.parse() {
+            on_choice(index);
+        }
+    });
+    dialog.present(Some(parent));
+    dialog.upcast()
+}
+
 /// Pide una línea de texto. Devuelve el diálogo, como el resto, para que quien
 /// llama pueda reaccionar a su cierre.
 ///
@@ -334,6 +360,102 @@ pub fn new_session(
 }
 
 
+/// Una sesión que se ofrece en [`pick_sessions`].
+pub struct SessionChoice {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    /// Si sale ya marcada.
+    pub checked: bool,
+}
+
+/// Lista de sesiones con casillas, para archivar o recuperar varias de una
+/// vez. `on_accept` recibe los identificadores de las marcadas.
+pub fn pick_sessions(
+    parent: &impl IsA<gtk::Widget>,
+    title: &str,
+    description: &str,
+    accept_label: &str,
+    choices: Vec<SessionChoice>,
+    on_accept: impl Fn(Vec<String>) + 'static,
+) -> adw::Dialog {
+    let dialog = adw::Dialog::builder().title(title).content_width(620).content_height(560).build();
+    let group = adw::PreferencesGroup::new();
+    group.set_description(Some(description));
+    let accept = gtk::Button::new();
+    accept.add_css_class("suggested-action");
+
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Filtrar"));
+    search.set_visible(choices.len() > 8);
+    let mut rows: Vec<(adw::ActionRow, String)> = Vec::new();
+    let mut checks: Vec<(gtk::CheckButton, String)> = Vec::new();
+    for choice in &choices {
+        let row = adw::ActionRow::builder()
+            .title(gtk::glib::markup_escape_text(&choice.name))
+            .subtitle(gtk::glib::markup_escape_text(&choice.detail))
+            .build();
+        let check = gtk::CheckButton::new();
+        check.set_valign(gtk::Align::Center);
+        check.set_active(choice.checked);
+        row.add_prefix(&check);
+        row.set_activatable_widget(Some(&check));
+        group.add(&row);
+        rows.push((row, format!("{} {}", choice.name, choice.detail).to_lowercase()));
+        checks.push((check, choice.id.clone()));
+    }
+    search.connect_search_changed(move |entry| {
+        let wanted = entry.text().trim().to_lowercase();
+        for (row, text) in &rows {
+            row.set_visible(wanted.is_empty() || text.contains(&wanted));
+        }
+    });
+    if choices.is_empty() {
+        let empty = adw::ActionRow::builder().title("No hay ninguna").build();
+        empty.add_css_class("dim-label");
+        group.add(&empty);
+    }
+
+    let checks = Rc::new(checks);
+    let update = {
+        let (checks, accept, label) = (checks.clone(), accept.clone(), accept_label.to_string());
+        move || {
+            let chosen = checks.iter().filter(|(c, _)| c.is_active()).count();
+            accept.set_sensitive(chosen > 0);
+            accept.set_label(&if chosen > 1 { format!("{label} {chosen}") } else { label.clone() });
+        }
+    };
+    update();
+    for (check, _) in checks.iter() {
+        let update = update.clone();
+        check.connect_toggled(move |_| update());
+    }
+    {
+        let (checks, dialog) = (checks.clone(), dialog.clone());
+        accept.connect_clicked(move |_| {
+            let chosen: Vec<String> =
+                checks.iter().filter(|(c, _)| c.is_active()).map(|(_, id)| id.clone()).collect();
+            dialog.close();
+            on_accept(chosen);
+        });
+    }
+
+    let page = adw::PreferencesPage::new();
+    page.add(&group);
+    let header = adw::HeaderBar::new();
+    header.pack_end(&accept);
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&header);
+    search.set_margin_start(12);
+    search.set_margin_end(12);
+    search.set_margin_bottom(6);
+    view.add_top_bar(&search);
+    view.set_content(Some(&page));
+    dialog.set_child(Some(&view));
+    dialog.present(Some(parent));
+    dialog
+}
+
 /// Por qué una conversación no se puede traer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
@@ -447,7 +569,7 @@ pub fn import_conversations(
 }
 
 /// Antigüedad en pocas palabras.
-fn ago(seconds: i64) -> String {
+pub fn ago(seconds: i64) -> String {
     match seconds.max(0) {
         s if s < 90 => "ahora mismo".to_string(),
         s if s < 3600 => format!("hace {} min", s / 60),

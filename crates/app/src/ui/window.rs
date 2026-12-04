@@ -8,6 +8,7 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
+use vte::prelude::TerminalExt;
 use gtk::{gdk, gio, glib};
 use alarviterm_core::actions::{self, Keymap};
 use alarviterm_core::claude::{self, conversations, AuthHint, Resume};
@@ -48,6 +49,29 @@ use super::terminal;
 /// Cada cuánto se consulta al backend mientras la ventana está activa. Es una
 /// sola ejecución de tmux de pocos milisegundos. Con la ventana en segundo
 /// plano no se consulta nada.
+/// Lo que ya existe con el nombre de una sesión que se va a crear.
+enum Duplicate {
+    /// Una sesión de ALarviTerm, por su identificador.
+    Session(String),
+    /// Una conversación guardada de Claude Code. `open` si otro terminal la tiene abierta.
+    Conversation { id: String, modified: i64, open: bool },
+}
+
+/// De qué sesiones se ofrece la limpieza en bloque.
+#[derive(Clone, Copy)]
+enum IdleScope {
+    All,
+    Project(i64),
+    Group(i64),
+}
+
+/// Días sin uso a partir de los que la limpieza en bloque propone archivar
+/// una sesión cuando no hay ningún plazo configurado.
+const DEFAULT_IDLE_DAYS: u32 = 30;
+/// Cada cuánto se revisa el archivado por plazo, y cuánto se espera tras arrancar.
+const ARCHIVE_CHECK_SECONDS: u32 = 1800;
+const ARCHIVE_FIRST_SECONDS: u32 = 20;
+
 /// Cuántas conversaciones recientes se ofrecen para continuar.
 const RECENT_CONVERSATIONS: usize = 80;
 const REFRESH_SECONDS: u32 = 10;
@@ -95,6 +119,13 @@ const CENTER_CODE: &str = "center-code";
 
 const KEY_LAST_SESSION: &str = "ui.last_session";
 const KEY_LAYOUT: &str = "ui.layout";
+const KEY_ZOOM: &str = "ui.zoom";
+/// Carpetas añadidas a mano a la pestaña de código, una ruta por línea.
+const KEY_CODE_FOLDERS: &str = "code.folders";
+/// Límites y paso de la ampliación del texto de los terminales.
+const ZOOM_MIN: f64 = 0.5;
+const ZOOM_MAX: f64 = 3.0;
+const ZOOM_STEP: f64 = 1.1;
 const KEY_SIDEBAR_WIDTH: &str = "ui.sidebar_width";
 const KEY_SIDEBAR_VISIBLE: &str = "ui.sidebar_visible";
 const KEY_WINDOW_WIDTH: &str = "ui.window_width";
@@ -131,6 +162,8 @@ struct Inner {
     /// para no entrar en bucle si la conexión falla de inmediato.
     detached: RefCell<HashSet<String>>,
     ungrouped_collapsed: Cell<bool>,
+    /// Ampliación del texto de los terminales. 1 es el tamaño del perfil.
+    zoom: Cell<f64>,
     backend_label: String,
     backend_ok: bool,
     /// Vigilancia del directorio de estado. Debe vivir tanto como la ventana.
@@ -271,6 +304,10 @@ impl MainWindow {
         let sidebar_visible = setting(KEY_SIDEBAR_VISIBLE).as_deref() != Some("0");
         let ungrouped_collapsed = setting(KEY_UNGROUPED_COLLAPSED).as_deref() == Some("1");
         let keymap = setting(KEY_KEYMAP).map(|json| Keymap::from_json(&json)).unwrap_or_default();
+        let zoom = setting(KEY_ZOOM)
+            .and_then(|z| z.parse::<f64>().ok())
+            .filter(|z| z.is_finite())
+            .map_or(1.0, |z| z.clamp(ZOOM_MIN, ZOOM_MAX));
         // Una disposición guardada ilegible no debe impedir el arranque.
         let mut layout = setting(KEY_LAYOUT)
             .and_then(|json| match Layout::from_json(&json) {
@@ -315,6 +352,8 @@ impl MainWindow {
         let main_menu = gio::Menu::new();
         main_menu.append_item(&sidebar::plain_item("Paleta de comandos", "win.command-palette"));
         main_menu.append_item(&sidebar::plain_item("Continuar una conversación", "win.resume-conversation"));
+        main_menu.append_item(&sidebar::plain_item("Archivar las sesiones inactivas…", "win.archive-idle"));
+        main_menu.append_item(&sidebar::plain_item("Sesiones archivadas", "win.archived-sessions"));
         main_menu.append_item(&sidebar::plain_item("Proyectos", "win.projects"));
         main_menu.append_item(&sidebar::plain_item("Atajos de teclado", "win.shortcuts"));
         main_menu.append_item(&sidebar::plain_item("Estadísticas de uso", "win.stats"));
@@ -476,6 +515,7 @@ impl MainWindow {
             terminals: RefCell::new(HashMap::new()),
             detached: RefCell::new(HashSet::new()),
             ungrouped_collapsed: Cell::new(ungrouped_collapsed),
+            zoom: Cell::new(zoom),
             backend_label,
             backend_ok,
             state_monitor: RefCell::new(None),
@@ -870,12 +910,13 @@ impl MainWindow {
         }
         let statuses = inner.plugin_status.borrow();
         let mut extras: HashMap<String, Vec<RowExtra>> = HashMap::new();
-        for plugin in &inner.plugins {
+        for (index, plugin) in inner.plugins.iter().enumerate() {
             let Some(status) = statuses.get(&plugin.id) else {
                 continue;
             };
             for (session, entry) in &status.sessions {
                 extras.entry(session.clone()).or_default().push(RowExtra {
+                    plugin: index,
                     badge: entry.badge.clone(),
                     tone: entry.tone,
                     timer_since: entry.timer_since,
@@ -886,12 +927,31 @@ impl MainWindow {
                         .filter(|action| action.button)
                         .map(|action| RowButton {
                             label: action.label.clone(),
+                            text: action.text.clone(),
+                            icon_file: action.icon.as_deref().and_then(|icon| plugin.icon_file(icon)),
                             icon: action.icon.clone(),
+                            tone: action.tone,
+                            slot: action.slot.clone().unwrap_or_else(|| action.id.clone()),
                             target: plugin_target(&action.id, session, &plugin.id),
                         })
                         .collect(),
                 });
             }
+        }
+        // El puesto de cada sesión lo da el primer complemento que lo diga.
+        let mut ranks: HashMap<String, i64> = HashMap::new();
+        for plugin in &inner.plugins {
+            let Some(status) = statuses.get(&plugin.id) else { continue };
+            for (session, entry) in &status.sessions {
+                if let Some(order) = entry.order {
+                    ranks.entry(session.clone()).or_insert(order);
+                }
+            }
+        }
+        if inner.sidebar.set_ranks(ranks) {
+            let snapshot = inner.snapshot.borrow();
+            inner.sidebar.rebuild(&snapshot, self.selected().as_deref(), inner.ungrouped_collapsed.get());
+            *inner.signature.borrow_mut() = Some(inner.sidebar.signature(&snapshot));
         }
         inner.sidebar.set_extras(&extras);
         drop(statuses);
@@ -963,12 +1023,60 @@ impl MainWindow {
         self.close_code();
     }
 
+    /// Carpetas añadidas a mano a la pestaña de código.
+    fn code_folders(&self) -> Vec<std::path::PathBuf> {
+        let saved = self.0.manager.borrow().db().setting(KEY_CODE_FOLDERS).ok().flatten().unwrap_or_default();
+        saved.lines().filter(|line| !line.is_empty()).map(std::path::PathBuf::from).collect()
+    }
+
+    fn save_code_folders(&self, folders: &[std::path::PathBuf]) {
+        let text: Vec<String> = folders.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        self.save_setting(KEY_CODE_FOLDERS, &text.join("\n"));
+    }
+
+    /// Pide una carpeta y la añade a la pestaña de código, si es de git.
+    fn add_code_folder(&self) {
+        let chooser = gtk::FileDialog::builder().title("Carpeta con un repositorio de git").modal(true).build();
+        if let Some(home) = glib::home_dir().to_str() {
+            chooser.set_initial_folder(Some(&gio::File::for_path(home)));
+        }
+        let weak = self.weak();
+        chooser.select_folder(Some(&self.0.window), gio::Cancellable::NONE, move |result| {
+            // Cancelar el selector llega como error, no hay nada que avisar.
+            let Some(path) = result.ok().and_then(|file| file.path()) else { return };
+            let Some(inner) = weak.upgrade() else { return };
+            let this = MainWindow(inner);
+            let Some(repo) = alarviterm_core::scm::repo(&path) else {
+                this.toast(&format!("{} no es un repositorio de git", display_path(&path)));
+                return;
+            };
+            let mut folders = this.code_folders();
+            if folders.contains(&repo.root) {
+                this.toast("Ese repositorio ya está en la lista");
+            } else {
+                folders.push(repo.root.clone());
+                this.save_code_folders(&folders);
+            }
+            *this.0.code_expand.borrow_mut() = Some((repo.root, false));
+            this.refresh_code();
+        });
+    }
+
+    /// Quita de la pestaña de código una carpeta añadida a mano.
+    fn remove_code_folder(&self, root: &std::path::Path) {
+        let mut folders = self.code_folders();
+        folders.retain(|folder| folder != root);
+        self.save_code_folders(&folders);
+        self.refresh_code();
+    }
+
     /// Carpetas en las que hay algo abierto: las de los proyectos y las de
-    /// las sesiones sin archivar.
+    /// las sesiones sin archivar, más las añadidas a mano.
     fn code_dirs(&self) -> Vec<std::path::PathBuf> {
         let snapshot = self.0.snapshot.borrow();
         let mut dirs: Vec<std::path::PathBuf> = snapshot.projects.iter().map(|p| p.path.clone()).collect();
         dirs.extend(snapshot.sessions.iter().filter(|v| !v.session.archived).map(|v| v.session.cwd.clone()));
+        dirs.extend(self.code_folders());
         dirs.sort();
         dirs.dedup();
         dirs
@@ -982,6 +1090,7 @@ impl MainWindow {
             return;
         }
         inner.codebar.set_loading(true);
+        inner.codebar.set_extra(self.code_folders());
         let dirs = self.code_dirs();
         let weak = self.weak();
         glib::spawn_future_local(async move {
@@ -1173,7 +1282,7 @@ impl MainWindow {
         let Some(info) = sessions.iter().find(|s| s.id == session).cloned() else {
             return;
         };
-        let (action, weak) = (action.to_string(), self.weak());
+        let (action, session, weak) = (action.to_string(), session.to_string(), self.weak());
         glib::spawn_future_local(async move {
             let job = plugin.clone();
             let result = gio::spawn_blocking(move || {
@@ -1185,8 +1294,10 @@ impl MainWindow {
                 return;
             };
             let this = MainWindow(inner);
+            let mut outcome_menu = Vec::new();
             match outcome {
                 Ok(outcome) => {
+                    outcome_menu = outcome.menu.clone();
                     if let Some(message) = &outcome.message {
                         this.0.toasts.add_toast(adw::Toast::new(message));
                     } else if !outcome.ok {
@@ -1202,7 +1313,20 @@ impl MainWindow {
                 }
                 Err(e) => this.toast(&e.to_string()),
             }
+            let choices = outcome_menu;
             this.plugin_answered(&plugin, status);
+            // El menú se abre después de repintar las filas, o se cerraría.
+            if !choices.is_empty() {
+                let menu = gio::Menu::new();
+                for choice in &choices {
+                    menu.append_item(&sidebar::menu_item(
+                        &choice.label,
+                        "win.plugin-action",
+                        &plugin_target(&choice.id, &session, &plugin.id),
+                    ));
+                }
+                this.0.sidebar.show_menu_for(&session, &menu);
+            }
         });
     }
 
@@ -1689,6 +1813,7 @@ impl MainWindow {
             .profile(session.session.profile.as_deref())
             .clone();
         let terminal = terminal::spawn(&attach, &cwd, &profile, move |t| on_exit(t.clone()));
+        terminal.set_font_scale(self.0.zoom.get());
         let replaced = self.0.terminals.borrow_mut().insert(id, terminal.clone());
         // Se suelta ya sin la tabla prestada, igual que en `forget_terminal`.
         drop(replaced);
@@ -2032,6 +2157,9 @@ impl MainWindow {
         self.add_action("new-session", |this| this.new_session_dialog(None));
         self.add_action("resume-conversation", |this| this.resume_conversations());
         self.add_action("new-terminal", |this| this.new_terminal(false));
+        self.add_action("zoom-in", |this| this.zoom(Some(1)));
+        self.add_action("zoom-out", |this| this.zoom(Some(-1)));
+        self.add_action("zoom-reset", |this| this.zoom(None));
         self.add_action("new-terminal-beside", |this| this.new_terminal(true));
         self.add_action("new-group", |this| this.new_group_dialog());
         self.add_action("toggle-sidebar", |this| this.toggle_sidebar());
@@ -2084,6 +2212,10 @@ impl MainWindow {
         self.add_target_action("session-scm", |this, id| this.show_scm(id));
         self.add_target_action("code-worktree-remove", |this, root| {
             this.remove_worktree(std::path::PathBuf::from(root));
+        });
+        self.add_action("code-folder-add", |this| this.add_code_folder());
+        self.add_target_action("code-folder-remove", |this, root| {
+            this.remove_code_folder(std::path::Path::new(root));
         });
         self.add_action("projects", |this| this.show_projects());
         self.add_action("current-archive", |this| match this.selected() {
@@ -2289,6 +2421,18 @@ impl MainWindow {
                 }
             });
         }
+        self.add_action("archived-sessions", |this| this.archived_dialog());
+        self.add_action("archive-idle", |this| this.archive_idle_dialog(IdleScope::All));
+        self.add_target_action("project-archive-idle", |this, project| {
+            if let Ok(id) = project.parse() {
+                this.archive_idle_dialog(IdleScope::Project(id));
+            }
+        });
+        self.add_target_action("group-archive-idle", |this, group| {
+            if let Ok(id) = group.parse() {
+                this.archive_idle_dialog(IdleScope::Group(id));
+            }
+        });
         self.add_target_action("group-new-session", |this, group| {
             this.new_session_dialog(group.parse().ok())
         });
@@ -2462,6 +2606,7 @@ impl MainWindow {
                 ("Añadir conversaciones existentes al proyecto", "project-import"),
                 ("Encender las sesiones del proyecto", "project-start"),
                 ("Apagar las sesiones del proyecto", "project-stop"),
+                ("Archivar las sesiones inactivas del proyecto", "project-archive-idle"),
             ] {
                 commands.push(Command {
                     title: format!("{title} {}", project.name),
@@ -2612,6 +2757,22 @@ impl MainWindow {
         self.reload(false);
     }
 
+    /// Amplía o reduce el texto de todos los terminales. Sin paso vuelve al
+    /// tamaño del perfil. Se recuerda entre arranques.
+    fn zoom(&self, steps: Option<i32>) {
+        let zoom = match steps {
+            Some(steps) => (self.0.zoom.get() * ZOOM_STEP.powi(steps)).clamp(ZOOM_MIN, ZOOM_MAX),
+            None => 1.0,
+        };
+        // Cerca de 1 se deja en 1 exacto, para que ampliar y reducir vuelva al punto de partida.
+        let zoom = if (zoom - 1.0).abs() < 0.01 { 1.0 } else { zoom };
+        self.0.zoom.set(zoom);
+        for terminal in self.0.terminals.borrow().values() {
+            terminal.set_font_scale(zoom);
+        }
+        self.run(|m| m.db().set_setting(KEY_ZOOM, &format!("{zoom:.4}")));
+    }
+
     /// Vuelve a aplicar su perfil a cada terminal abierto.
     fn restyle_terminals(&self) {
         let settings = self.0.settings.borrow();
@@ -2627,17 +2788,187 @@ impl MainWindow {
     }
 
     fn set_archived(&self, id: &str, archived: bool) {
-        if self.run(|m| m.set_archived(id, archived)).is_none() {
+        if archived {
+            self.archive_sessions(vec![id.to_string()], false);
+        } else if self.run(|m| m.set_archived(id, false)).is_some() {
+            self.reload(true);
+        }
+    }
+
+    /// Archiva varias sesiones: las apaga y las quita de la vista. El aviso
+    /// permite deshacerlo. `automatic` si lo ha hecho la limpieza por plazo.
+    fn archive_sessions(&self, ids: Vec<String>, automatic: bool) {
+        let mut done = Vec::new();
+        for id in ids {
+            if self.run(|m| m.set_archived(&id, true)).is_some() {
+                self.0.layout.borrow_mut().close_tab(&id);
+                done.push(id);
+            }
+        }
+        if done.is_empty() {
             return;
         }
-        if archived {
-            // Deja de estar a la vista, pero su proceso sigue.
-            self.0.layout.borrow_mut().close_tab(id);
-            self.0.toasts.add_toast(adw::Toast::new(
-                "Sesión archivada. Está en el filtro Archivadas de la barra lateral",
-            ));
+        self.reload(true);
+        let what = match (done.len(), automatic) {
+            (1, false) => "Sesión archivada y apagada".to_string(),
+            (1, true) => "1 sesión archivada por llevar tiempo sin uso".to_string(),
+            (n, false) => format!("{n} sesiones archivadas y apagadas"),
+            (n, true) => format!("{n} sesiones archivadas por llevar tiempo sin uso"),
+        };
+        log::info!("{what}");
+        let toast = adw::Toast::new(&what);
+        toast.set_button_label(Some("Deshacer"));
+        toast.set_timeout(if automatic { 0 } else { 8 });
+        let undo = self.handler(move |this, ()| this.recover_sessions(done.clone(), false));
+        toast.connect_button_clicked(move |_| undo(()));
+        self.0.toasts.add_toast(toast);
+    }
+
+    /// Devuelve sesiones archivadas a la lista. Quedan apagadas. Con `open`
+    /// se enseña la primera.
+    fn recover_sessions(&self, ids: Vec<String>, open: bool) {
+        // Recuperar cuenta como uso: si no, el plazo la archivaría otra vez enseguida.
+        let now = alarviterm_core::now_unix();
+        self.run(|m| m.db().touch_sessions_active(&ids, now));
+        let mut first = None;
+        for id in ids {
+            if self.run(|m| m.set_archived(&id, false)).is_some() {
+                first.get_or_insert(id);
+            }
         }
         self.reload(true);
+        if let (true, Some(id)) = (open, first) {
+            self.open_session(&id);
+        }
+    }
+
+    /// Limpieza por plazo: apunta qué sesiones siguen vivas y archiva las
+    /// apagadas que han superado el plazo de su proyecto o el general.
+    fn auto_archive(&self) {
+        let general = self.0.settings.borrow().archive_days;
+        let now = alarviterm_core::now_unix();
+        let overdue = self.run(|m| {
+            let snapshot = m.snapshot()?;
+            m.mark_alive(&snapshot, now)?;
+            m.overdue_sessions(&snapshot, general, now)
+        });
+        if let Some(overdue) = overdue.filter(|found| !found.is_empty()) {
+            self.archive_sessions(overdue.into_iter().map(|idle| idle.id).collect(), true);
+        }
+    }
+
+    /// Ofrece archivar de una vez las sesiones apagadas de un proyecto, de un
+    /// grupo o de todo. Salen marcadas las que llevan más tiempo sin uso.
+    fn archive_idle_dialog(&self, scope: IdleScope) {
+        let general = self.0.settings.borrow().archive_days;
+        let now = alarviterm_core::now_unix();
+        let Some(idle) = self.run(|m| m.idle_sessions(&m.snapshot()?)) else {
+            return;
+        };
+        let snapshot = self.0.snapshot.borrow();
+        let project = |id: Option<i64>| id.and_then(|id| snapshot.projects.iter().find(|p| p.id == id));
+        let (title, place) = match scope {
+            IdleScope::Project(id) => (
+                "Archivar sesiones inactivas",
+                project(Some(id)).map(|p| format!(" del proyecto {}", p.name)).unwrap_or_default(),
+            ),
+            IdleScope::Group(id) => (
+                "Archivar sesiones inactivas",
+                snapshot.groups.iter().find(|g| g.id == id).map(|g| format!(" del grupo {}", g.name)).unwrap_or_default(),
+            ),
+            IdleScope::All => ("Archivar sesiones inactivas", String::new()),
+        };
+        let choices: Vec<dialogs::SessionChoice> = idle
+            .into_iter()
+            .filter(|i| match scope {
+                IdleScope::Project(id) => i.project_id == Some(id),
+                IdleScope::Group(id) => i.group_id == Some(id),
+                IdleScope::All => true,
+            })
+            .map(|i| {
+                // Sin plazo configurado se proponen las de más de un mes.
+                let days = project(i.project_id)
+                    .map(|p| p.archive_days)
+                    .filter(|d| *d > 0)
+                    .or(Some(general).filter(|d| *d > 0))
+                    .unwrap_or(DEFAULT_IDLE_DAYS);
+                let mut detail = vec![format!("último uso {}", dialogs::ago(now - i.last_used))];
+                if let (IdleScope::All | IdleScope::Group(_), Some(p)) = (scope, project(i.project_id)) {
+                    detail.insert(0, p.name.clone());
+                }
+                dialogs::SessionChoice {
+                    checked: now - i.last_used >= i64::from(days) * 86_400,
+                    id: i.id,
+                    name: i.name,
+                    detail: detail.join("  ·  "),
+                }
+            })
+            .collect();
+        drop(snapshot);
+        let on_accept = self.handler(|this, ids: Vec<String>| this.archive_sessions(ids, false));
+        let dialog = dialogs::pick_sessions(
+            &self.0.window,
+            title,
+            &format!(
+                "Sesiones apagadas{place}, de la que más tiempo lleva sin uso a la que menos. Las que \
+                 archives salen de la lista sin borrarse: su conversación sigue en disco y se recuperan \
+                 desde el enlace de archivadas, al pie de la barra lateral."
+            ),
+            "Archivar",
+            choices,
+            on_accept,
+        );
+        self.refocus_after(&dialog);
+    }
+
+    /// Sesiones archivadas, para devolverlas a la lista.
+    fn archived_dialog(&self) {
+        let now = alarviterm_core::now_unix();
+        let used = self.run(|m| m.db().sessions_last_used()).unwrap_or_default();
+        let keeps = limits::claude_config_dir().map(|dir| conversations::cleanup_days(&dir));
+        let snapshot = self.0.snapshot.borrow();
+        let mut archived: Vec<&SessionView> = snapshot.sessions.iter().filter(|v| v.session.archived).collect();
+        archived.sort_by_key(|v| std::cmp::Reverse(used.get(&v.session.id).copied().unwrap_or(0)));
+        let choices: Vec<dialogs::SessionChoice> = archived
+            .into_iter()
+            .map(|v| {
+                let mut detail = Vec::new();
+                if let Some(p) = v.session.project_id.and_then(|id| snapshot.projects.iter().find(|p| p.id == id)) {
+                    detail.push(p.name.clone());
+                }
+                detail.push(display_path(&v.session.cwd));
+                if let Some(last) = used.get(&v.session.id) {
+                    detail.push(format!("último uso {}", dialogs::ago(now - last)));
+                }
+                dialogs::SessionChoice {
+                    id: v.session.id.clone(),
+                    name: v.session.name.clone(),
+                    detail: detail.join("  ·  "),
+                    checked: false,
+                }
+            })
+            .collect();
+        drop(snapshot);
+        let note = match keeps {
+            Some(days) => format!(
+                " Claude Code conserva las conversaciones sin uso {days} días: pasado ese tiempo la \
+                 sesión vuelve, pero empieza de cero."
+            ),
+            None => String::new(),
+        };
+        let on_accept = self.handler(|this, ids: Vec<String>| this.recover_sessions(ids, true));
+        let dialog = dialogs::pick_sessions(
+            &self.0.window,
+            "Sesiones archivadas",
+            &format!(
+                "Las que recuperes vuelven a la lista, apagadas. Al encenderlas continúan su \
+                 conversación con el historial.{note}"
+            ),
+            "Recuperar",
+            choices,
+            on_accept,
+        );
+        self.refocus_after(&dialog);
     }
 
     fn show_projects(&self) {
@@ -2888,6 +3219,18 @@ impl MainWindow {
             .window
             .connect_is_active_notify(move |window| on_active(window.is_active()));
 
+        // Archivado por plazo: poco después de arrancar y luego cada media hora.
+        for (seconds, repeat) in [(ARCHIVE_FIRST_SECONDS, false), (ARCHIVE_CHECK_SECONDS, true)] {
+            let weak = self.weak();
+            glib::timeout_add_seconds_local(seconds, move || {
+                let Some(inner) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                MainWindow(inner).auto_archive();
+                if repeat { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+            });
+        }
+
         let weak = self.weak();
         glib::timeout_add_seconds_local(REFRESH_SECONDS, move || {
             let Some(inner) = weak.upgrade() else {
@@ -3052,6 +3395,7 @@ impl MainWindow {
     }
 
     fn show_context_menu(&self, x: f64, y: f64) {
+        let started = std::time::Instant::now();
         let menu = gio::Menu::new();
         match self.0.sidebar.target_at(y) {
             Some(RowTarget::Session(id)) => {
@@ -3195,6 +3539,11 @@ impl MainWindow {
                 ));
                 menu.append_item(&sidebar::menu_item("Encender las sesiones del grupo", "win.group-start", &target));
                 menu.append_item(&sidebar::menu_item("Apagar las sesiones del grupo", "win.group-stop", &target));
+                menu.append_item(&sidebar::menu_item(
+                    "Archivar las sesiones inactivas…",
+                    "win.group-archive-idle",
+                    &target,
+                ));
                 menu.append_item(&sidebar::menu_item("Renombrar grupo", "win.group-rename", &target));
                 menu.append_item(&sidebar::menu_item("Subir grupo", "win.group-up", &target));
                 menu.append_item(&sidebar::menu_item("Bajar grupo", "win.group-down", &target));
@@ -3204,9 +3553,11 @@ impl MainWindow {
                 menu.append_item(&sidebar::plain_item("Nueva sesión", "win.new-session"));
                 menu.append_item(&sidebar::plain_item("Continuar una conversación", "win.resume-conversation"));
                 menu.append_item(&sidebar::plain_item("Nuevo grupo", "win.new-group"));
+                menu.append_item(&sidebar::plain_item("Archivar las sesiones inactivas…", "win.archive-idle"));
+                menu.append_item(&sidebar::plain_item("Sesiones archivadas", "win.archived-sessions"));
             }
         }
-        self.0.sidebar.show_menu(&menu, x, y);
+        self.0.sidebar.show_menu(&menu, x, y, started);
     }
 
     fn new_session_dialog(&self, group_id: Option<i64>) {
@@ -3235,12 +3586,141 @@ impl MainWindow {
                 return Ok(());
             };
             let this = MainWindow(inner);
+            // Un nombre que ya existe en esa carpeta suele ser un descuido.
+            if let Some(duplicate) = this.duplicate_of(&new) {
+                this.ask_duplicate(new, duplicate);
+                return Ok(());
+            }
             let created = this.0.manager.borrow().create_session(new);
             let session = created.map_err(|e| e.to_string())?;
             this.reload(false);
             this.open_session(&session.id);
             Ok(())
         });
+        self.refocus_after(&dialog);
+    }
+
+    /// Lo que ya existe con el nombre y la carpeta de una sesión de Claude
+    /// Code que se va a crear: una sesión de ALarviTerm o una conversación
+    /// guardada. Las mayúsculas no cuentan.
+    fn duplicate_of(&self, new: &NewSession) -> Option<Duplicate> {
+        if new.kind != SessionKind::Claude || new.resume.is_some() {
+            return None;
+        }
+        let wanted = new.name.trim().to_lowercase();
+        let snapshot = self.0.snapshot.borrow();
+        let same_folder = |v: &&SessionView| v.session.kind == SessionKind::Claude && v.session.cwd == new.cwd;
+        if let Some(view) =
+            snapshot.sessions.iter().filter(same_folder).find(|v| v.session.name.trim().to_lowercase() == wanted)
+        {
+            return Some(Duplicate::Session(view.session.id.clone()));
+        }
+        let config = limits::claude_config_dir()?;
+        let conversation = conversations::list(&config, &new.cwd)
+            .into_iter()
+            .find(|c| c.title.as_deref().is_some_and(|t| t.trim().to_lowercase() == wanted))?;
+        // Puede ser ya una sesión de aquí con otro nombre.
+        if let Some(view) = snapshot
+            .sessions
+            .iter()
+            .find(|v| v.agent.as_ref().and_then(|a| a.conversation.as_deref()) == Some(conversation.id.as_str()))
+        {
+            return Some(Duplicate::Session(view.session.id.clone()));
+        }
+        let open = conversations::open_now(&config).contains_key(&conversation.id);
+        Some(Duplicate::Conversation { id: conversation.id, modified: conversation.modified, open })
+    }
+
+    /// Pregunta qué hacer con una sesión nueva cuyo nombre ya existe.
+    fn ask_duplicate(&self, new: NewSession, duplicate: Duplicate) {
+        let name = new.name.clone();
+        let folder = display_path(&new.cwd);
+        let create = {
+            let new = new.clone();
+            move |this: &MainWindow| {
+                if let Some(session) = this.run(|m| m.create_session(new.clone())) {
+                    this.reload(false);
+                    this.open_session(&session.id);
+                }
+            }
+        };
+        let dialog = match duplicate {
+            Duplicate::Session(existing) => {
+                let weak = self.weak();
+                let archived = self.view(&existing).is_some_and(|v| v.session.archived);
+                let (heading, body, first) = if archived {
+                    (
+                        format!("{name} está archivada"),
+                        format!(
+                            "Hay una sesión archivada con ese nombre en {folder}. Puedes recuperarla, con \
+                             su conversación, o crear otra aparte."
+                        ),
+                        "Recuperarla",
+                    )
+                } else {
+                    (
+                        format!("Ya tienes una sesión {name}"),
+                        format!("Hay una sesión con ese nombre en {folder}. Puedes ir a ella o crear otra aparte."),
+                        "Ir a la que existe",
+                    )
+                };
+                dialogs::choose(&self.0.window, &heading, &body, &[first, "Crear otra"], move |choice| {
+                    let Some(inner) = weak.upgrade() else { return };
+                    let this = MainWindow(inner);
+                    match (choice, archived) {
+                        (0, true) => this.recover_sessions(vec![existing.clone()], true),
+                        (0, false) => this.open_session(&existing),
+                        _ => create(&this),
+                    }
+                })
+            }
+            Duplicate::Conversation { open: true, .. } => {
+                let weak = self.weak();
+                dialogs::choose(
+                    &self.0.window,
+                    &format!("{name} está abierta en otro terminal"),
+                    &format!(
+                        "Hay una conversación de Claude Code con ese nombre en {folder}, y ahora mismo está \
+                         abierta fuera de ALarviTerm. Para continuarla aquí, ciérrala allí y vuelve a \
+                         intentarlo. También puedes crear una nueva con el mismo nombre."
+                    ),
+                    &["Crear una nueva"],
+                    move |_| {
+                        if let Some(inner) = weak.upgrade() {
+                            create(&MainWindow(inner));
+                        }
+                    },
+                )
+            }
+            Duplicate::Conversation { id, modified, open: false } => {
+                let weak = self.weak();
+                let age = dialogs::ago(alarviterm_core::now_unix() - modified);
+                dialogs::choose(
+                    &self.0.window,
+                    &format!("Ya existe una conversación {name}"),
+                    &format!(
+                        "En {folder} hay una conversación de Claude Code con ese nombre, usada {age}. \
+                         Puedes continuarla con su historial o crear una nueva aparte."
+                    ),
+                    &["Continuar la que existe", "Crear una nueva"],
+                    move |choice| {
+                        let Some(inner) = weak.upgrade() else { return };
+                        let this = MainWindow(inner);
+                        match choice {
+                            0 => {
+                                let mut resumed = new.clone();
+                                resumed.resume = Some(id.clone());
+                                if let Some(session) = this.run(|m| m.create_session(resumed)) {
+                                    this.reload(false);
+                                    this.open_session(&session.id);
+                                }
+                            }
+                            _ => create(&this),
+                        }
+                    },
+                )
+            }
+        };
         self.refocus_after(&dialog);
     }
 

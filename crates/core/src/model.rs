@@ -108,6 +108,9 @@ pub struct Project {
     /// Fichero de imagen que identifica al proyecto, o vacío. Si lo hay se
     /// enseña en lugar del icono de texto.
     pub image: String,
+    /// Días sin uso tras los que una sesión apagada del proyecto se archiva
+    /// sola. Cero: lo que digan los ajustes generales.
+    pub archive_days: u32,
     pub position: i64,
 }
 
@@ -121,6 +124,7 @@ pub struct NewProject {
     pub startup: String,
     pub account: String,
     pub image: String,
+    pub archive_days: u32,
 }
 
 impl NewProject {

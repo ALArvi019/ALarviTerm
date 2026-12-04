@@ -220,8 +220,13 @@ pub fn editor(
          estadísticas de cada cuenta. Aquí no se guarda ninguna credencial.",
     ));
 
+    let archive = adw::SpinRow::with_range(0.0, f64::from(alarviterm_core::settings::MAX_ARCHIVE_DAYS), 1.0);
+    archive.set_title("Archivar las sesiones apagadas tras estos días sin uso");
+    archive.set_subtitle("Cero: el plazo general de Ajustes. Archivar no borra nada.");
+
     match existing {
         Some(project) => {
+            archive.set_value(f64::from(project.archive_days));
             name.set_text(&project.name);
             directory.set_text(&display_path(&project.path));
             let index = PROJECT_COLORS
@@ -260,6 +265,8 @@ pub fn editor(
         .build();
     launch.add(&env);
     launch.add(&startup);
+    let upkeep = adw::PreferencesGroup::builder().title("Limpieza").build();
+    upkeep.add(&archive);
     launch.add(&account);
 
     let error = gtk::Label::new(None);
@@ -276,6 +283,7 @@ pub fn editor(
     content.append(&basics);
     content.append(&look);
     content.append(&launch);
+    content.append(&upkeep);
     content.append(&error);
 
     let cancel = gtk::Button::with_label("Cancelar");
@@ -359,6 +367,7 @@ pub fn editor(
                             "" => String::new(),
                             path => expand_tilde(path).to_string_lossy().into_owned(),
                         },
+                        archive_days: archive.value() as u32,
                     })
                 });
             match result {

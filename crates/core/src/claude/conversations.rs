@@ -76,6 +76,21 @@ pub fn list(config_dir: &Path, cwd: &Path) -> Vec<Conversation> {
     found
 }
 
+/// Días que Claude Code conserva una conversación sin uso antes de borrarla,
+/// si el usuario no dice otra cosa en sus ajustes.
+const DEFAULT_CLEANUP_DAYS: u32 = 30;
+
+/// Días que Claude Code conserva las conversaciones sin uso, según el
+/// `cleanupPeriodDays` de sus ajustes. Pasado ese plazo una sesión archivada
+/// se puede recuperar, pero ya sin historial que continuar.
+pub fn cleanup_days(config_dir: &Path) -> u32 {
+    std::fs::read(config_dir.join("settings.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|settings| settings.get("cleanupPeriodDays").and_then(Value::as_u64))
+        .map_or(DEFAULT_CLEANUP_DAYS, |days| days.min(u64::from(u32::MAX)) as u32)
+}
+
 /// Cuánto se lee del principio de una transcripción para dar con su carpeta.
 const CWD_SCAN_BYTES: u64 = 512 * 1024;
 
@@ -365,6 +380,17 @@ mod tests {
         for dir in [&config, &one] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn reads_how_long_claude_code_keeps_conversations() {
+        let config = scratch("cleanup");
+        assert_eq!(cleanup_days(&config), 30);
+        std::fs::write(config.join("settings.json"), "{\"cleanupPeriodDays\": 365}").expect("ajustes");
+        assert_eq!(cleanup_days(&config), 365);
+        std::fs::write(config.join("settings.json"), "no es json").expect("ajustes");
+        assert_eq!(cleanup_days(&config), 30);
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     #[test]

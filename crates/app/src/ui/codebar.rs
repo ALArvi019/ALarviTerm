@@ -34,6 +34,8 @@ pub struct CodeBar {
     collapsed: RefCell<HashSet<String>>,
     /// Fichero abierto en la comparación.
     selected: RefCell<Option<(PathBuf, String)>>,
+    /// Carpetas añadidas a mano, por la raíz de su repositorio.
+    extra: RefCell<Vec<PathBuf>>,
 }
 
 impl CodeBar {
@@ -83,6 +85,7 @@ impl CodeBar {
             expanded: RefCell::new(HashSet::new()),
             collapsed: RefCell::new(HashSet::new()),
             selected: RefCell::new(None),
+            extra: RefCell::new(Vec::new()),
         });
 
         let weak = Rc::downgrade(&bar);
@@ -97,30 +100,51 @@ impl CodeBar {
                 bar.toggle_all();
             }
         });
-        // Clic derecho sobre la cabecera de un repositorio.
+        // Clic derecho: sobre la cabecera de un repositorio, lo que se puede
+        // hacer con él. En cualquier otro sitio, añadir una carpeta.
         let secondary = gtk::GestureClick::new();
         secondary.set_button(gdk::BUTTON_SECONDARY);
         let weak = Rc::downgrade(&bar);
-        secondary.connect_pressed(move |_, _, _, y| {
+        secondary.connect_pressed(move |_, _, x, y| {
             let Some(bar) = weak.upgrade() else { return };
-            let Some(row) = bar.list.row_at_y(y as i32) else { return };
-            let name = row.widget_name();
-            let Some(index) = name.strip_prefix("r:").and_then(|i| i.parse::<usize>().ok()) else {
+            let menu = gio::Menu::new();
+            let add = || {
+                let item = gio::MenuItem::new(Some("Añadir carpeta…"), Some("win.code-folder-add"));
+                let section = gio::Menu::new();
+                section.append_item(&item);
+                section
+            };
+            let row = bar.list.row_at_y(y as i32);
+            let root = row.as_ref().and_then(|row| {
+                let name = row.widget_name();
+                let index = name.strip_prefix("r:")?.parse::<usize>().ok()?;
+                bar.repos.borrow().get(index).map(|r| r.root.clone())
+            });
+            let (Some(row), Some(root)) = (row, root) else {
+                menu.append_section(None, &add());
+                super::menus::popup_at(&bar.list, x, y, &menu);
                 return;
             };
-            let root = bar.repos.borrow().get(index).map(|r| r.root.clone());
-            let Some(root) = root else { return };
-            let menu = gio::Menu::new();
+            let section = gio::Menu::new();
+            if bar.extra.borrow().contains(&root) {
+                section.append_item(&super::menus::item(
+                    "Quitar esta carpeta de la lista",
+                    "win.code-folder-remove",
+                    &root.to_string_lossy(),
+                ));
+            }
             if scm::is_main_worktree(&root) {
                 // Sin acción, la entrada sale apagada: explica por qué no hay nada que hacer.
-                menu.append(Some("Árbol principal del repositorio, no se elimina"), None);
+                section.append(Some("Árbol principal del repositorio, no se elimina"), None);
             } else {
-                menu.append_item(&super::menus::item(
+                section.append_item(&super::menus::item(
                     "Eliminar este worktree…",
                     "win.code-worktree-remove",
                     &root.to_string_lossy(),
                 ));
             }
+            menu.append_section(None, &section);
+            menu.append_section(None, &add());
             super::menus::popup(&row, &menu);
         });
         bar.list.add_controller(secondary);
@@ -209,6 +233,11 @@ impl CodeBar {
         }
     }
 
+    /// Carpetas añadidas a mano: sus filas ofrecen quitarlas de la lista.
+    pub fn set_extra(&self, extra: Vec<PathBuf>) {
+        *self.extra.borrow_mut() = extra;
+    }
+
     /// Pone los repositorios leídos. Lo plegado y lo elegido se conservan.
     pub fn set_repos(&self, repos: Vec<Repo>) {
         *self.repos.borrow_mut() = repos;
@@ -295,7 +324,7 @@ impl CodeBar {
         let repos = self.repos.borrow();
         let total: usize = repos.iter().map(|repo| repo.changes.len()).sum();
         self.summary.set_text(&match (repos.len(), total) {
-            (0, _) => "Ninguna carpeta abierta es de git".to_string(),
+            (0, _) => "Ningún repositorio".to_string(),
             (1, 0) => "1 repositorio, sin cambios".to_string(),
             (n, 0) => format!("{n} repositorios, sin cambios"),
             (1, c) => format!("1 repositorio, {c} cambios"),
@@ -305,6 +334,22 @@ impl CodeBar {
         let collapsed = self.collapsed.borrow();
         let selected = self.selected.borrow();
         let mut chosen = None;
+        if repos.is_empty() {
+            let hint = gtk::Label::new(Some(
+                "Aquí salen los repositorios de git de tus proyectos y sesiones.\n\nCon el clic derecho puedes añadir cualquier otra carpeta.",
+            ));
+            hint.add_css_class("mt-stat-note");
+            hint.set_wrap(true);
+            hint.set_xalign(0.0);
+            hint.set_margin_top(8);
+            hint.set_margin_start(14);
+            hint.set_margin_end(14);
+            let row = gtk::ListBoxRow::new();
+            row.set_selectable(false);
+            row.set_activatable(false);
+            row.set_child(Some(&hint));
+            self.list.append(&row);
+        }
         for (index, repo) in repos.iter().enumerate() {
             let open = expanded.contains(&repo.root);
             let arrow = arrow_icon(open);

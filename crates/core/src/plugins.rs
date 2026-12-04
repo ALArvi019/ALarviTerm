@@ -36,6 +36,8 @@ const MAX_TIMEOUT: u64 = 60;
 const MAX_OUTPUT: u64 = 1024 * 1024;
 /// Acciones que se aceptan por sesión, para que un fallo no llene la lista.
 const MAX_ACTIONS: usize = 12;
+/// Letras que caben en el texto de un botón de la fila.
+const MAX_BUTTON_TEXT: usize = 24;
 const MAX_PANEL_ITEMS: usize = 200;
 const MAX_PANEL_TEXT: usize = 400;
 
@@ -53,6 +55,19 @@ pub struct Plugin {
     pub interval: u64,
     /// Segundos que se espera una respuesta.
     pub timeout: u64,
+}
+
+impl Plugin {
+    /// Fichero de imagen que corresponde al `icon` de una acción, si no es un
+    /// nombre de icono del tema sino un `.svg` o `.png` de la carpeta del
+    /// complemento. No se sale de ella.
+    pub fn icon_file(&self, icon: &str) -> Option<PathBuf> {
+        let relative = Path::new(icon);
+        let image = matches!(relative.extension().and_then(|e| e.to_str()), Some("svg" | "png"));
+        let inside = relative.components().all(|part| matches!(part, std::path::Component::Normal(_)));
+        let file = self.dir.join(relative);
+        (image && inside && file.is_file()).then_some(file)
+    }
 }
 
 impl Plugin {
@@ -262,6 +277,15 @@ pub struct PluginAction {
     pub icon: Option<String>,
     /// Si además del menú quiere un botón en la fila de la sesión.
     pub button: bool,
+    /// Color del botón.
+    pub tone: Tone,
+    /// Columna que ocupa su botón en la fila. Dos acciones que nunca salen a
+    /// la vez, como empezar y parar, comparten columna dando el mismo nombre.
+    /// Sin él, cada acción tiene la suya.
+    pub slot: Option<String>,
+    /// Texto corto que enseña el botón en lugar del icono. La etiqueta sigue
+    /// siendo su ayuda y su entrada en el menú.
+    pub text: Option<String>,
 }
 
 /// Cómo se pinta la etiqueta de una sesión.
@@ -272,6 +296,21 @@ pub enum Tone {
     Ok,
     Warn,
     Muted,
+    Danger,
+    Info,
+}
+
+impl Tone {
+    fn parse(value: Option<&Value>) -> Self {
+        match value.and_then(Value::as_str) {
+            Some("ok") => Tone::Ok,
+            Some("warn") => Tone::Warn,
+            Some("muted") => Tone::Muted,
+            Some("danger") => Tone::Danger,
+            Some("info") => Tone::Info,
+            _ => Tone::Normal,
+        }
+    }
 }
 
 /// Lo que un complemento quiere mostrar en una sesión.
@@ -282,6 +321,9 @@ pub struct SessionExtras {
     /// Segundos Unix desde los que corre un cronómetro, si hay alguno.
     pub timer_since: Option<i64>,
     pub tooltip: Option<String>,
+    /// Puesto de la sesión entre las de su grupo: las de número menor van
+    /// antes. Sin él, la sesión va detrás de las que lo tienen.
+    pub order: Option<i64>,
     pub actions: Vec<PluginAction>,
     /// Lista que se enseña en la columna lateral cuando la sesión está a la vista.
     pub panel: Option<Panel>,
@@ -360,6 +402,11 @@ impl PluginStatus {
                                     label: text(action, "label")?,
                                     icon: text(action, "icon"),
                                     button: action.get("button").and_then(Value::as_bool).unwrap_or(false),
+                                    tone: Tone::parse(action.get("tone")),
+                                    slot: text(action, "slot").filter(|slot| valid_action_id(slot)),
+                                    text: text(action, "text")
+                                        .map(|short| short.chars().take(MAX_BUTTON_TEXT).collect::<String>())
+                                        .filter(|short| !short.trim().is_empty()),
                                 })
                             })
                             .take(MAX_ACTIONS)
@@ -368,14 +415,10 @@ impl PluginStatus {
                     .unwrap_or_default();
                 let extras = SessionExtras {
                     badge: text(entry, "badge"),
-                    tone: match entry.get("tone").and_then(Value::as_str) {
-                        Some("ok") => Tone::Ok,
-                        Some("warn") => Tone::Warn,
-                        Some("muted") => Tone::Muted,
-                        _ => Tone::Normal,
-                    },
+                    tone: Tone::parse(entry.get("tone")),
                     timer_since: entry.get("timer_since").and_then(Value::as_f64).map(|t| t as i64),
                     tooltip: text(entry, "tooltip"),
+                    order: entry.get("order").and_then(Value::as_i64),
                     actions,
                     panel: entry.get("panel").and_then(Panel::parse),
                 };
@@ -403,6 +446,17 @@ pub struct ActionResult {
     pub message: Option<String>,
     /// Dirección que abrir en el navegador. Solo `http` y `https`.
     pub open_url: Option<String>,
+    /// Opciones entre las que elegir: la aplicación las enseña en un menú y
+    /// la elegida se ejecuta como otra acción sobre la misma sesión.
+    pub menu: Vec<MenuChoice>,
+}
+
+/// Una opción del menú con el que responde una acción.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuChoice {
+    /// Acción que se ejecuta al elegirla.
+    pub id: String,
+    pub label: String,
 }
 
 impl ActionResult {
@@ -414,6 +468,21 @@ impl ActionResult {
             message: text(&value, "message"),
             open_url: text(&value, "open_url")
                 .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+            menu: value
+                .get("menu")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|choice| {
+                            Some(MenuChoice {
+                                id: text(choice, "id").filter(|id| valid_action_id(id))?,
+                                label: text(choice, "label")?,
+                            })
+                        })
+                        .take(MAX_ACTIONS)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -509,7 +578,7 @@ input=$(cat)
 case "$1" in
   status)
     name=$(printf '%s' "$input" | sed 's/.*"name":"\([^"]*\)".*/\1/')
-    printf '{"sessions":{"s1":{"badge":"%s","tone":"ok","timer_since":100,"actions":[{"id":"go","label":"Ir","button":true},{"id":"mal id","label":"No"},{"id":"sin-etiqueta"}]}}}' "$name"
+    printf '{"sessions":{"s1":{"badge":"%s","tone":"ok","timer_since":100,"order":3,"actions":[{"id":"go","label":"Ir","button":true,"tone":"danger","slot":"marcha","text":"En curso"},{"id":"mal id","label":"No"},{"id":"sin-etiqueta"}]}}}' "$name"
     ;;
   action)
     printf '{"ok":true,"message":"hecho %s","open_url":"https://example.org/x"}' "$2"
@@ -525,8 +594,18 @@ esac
         assert_eq!(extras.badge.as_deref(), Some("Pagos"));
         assert_eq!(extras.tone, Tone::Ok);
         assert_eq!(extras.timer_since, Some(100));
+        assert_eq!(extras.order, Some(3));
         assert_eq!(extras.actions.len(), 1);
         assert!(extras.actions[0].button);
+        assert_eq!(extras.actions[0].tone, Tone::Danger);
+        assert_eq!(extras.actions[0].slot.as_deref(), Some("marcha"));
+        assert_eq!(extras.actions[0].text.as_deref(), Some("En curso"));
+        // El icono puede ser un fichero de la carpeta del complemento, y solo de ella.
+        std::fs::write(dir.join("logo.svg"), "<svg/>").expect("icono");
+        assert_eq!(plugin.icon_file("logo.svg"), Some(dir.join("logo.svg")));
+        assert_eq!(plugin.icon_file("../eco/logo.svg"), None);
+        assert_eq!(plugin.icon_file("run.sh"), None);
+        assert_eq!(plugin.icon_file("media-playback-start-symbolic"), None);
 
         let result = plugin.act("go", &session("s1", "Pagos")).expect("acción");
         assert!(result.ok);
@@ -564,6 +643,12 @@ esac
         assert!(!result.ok);
         assert_eq!(result.open_url, None);
         assert!(ActionResult::parse("nada").is_none());
+        // Un menú de opciones: las que no tienen identificador válido se descartan.
+        let result = ActionResult::parse(
+            r#"{"menu": [{"id": "mover-31", "label": "Pasar a Hecho"}, {"id": "mal id", "label": "No"}, {"id": "x"}]}"#,
+        )
+        .expect("resultado");
+        assert_eq!(result.menu, vec![MenuChoice { id: "mover-31".into(), label: "Pasar a Hecho".into() }]);
         assert!(valid_action_id("play_2-b"));
         assert!(!valid_action_id("a b"));
         assert!(!valid_action_id(""));

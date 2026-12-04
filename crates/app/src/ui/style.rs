@@ -562,12 +562,47 @@ progressbar.mt-meter-share > trough > progress { background-color: @mt_soft; }
   color: #3fb950;
 }
 button.mt-plugin-button {
-  min-height: 20px;
-  min-width: 20px;
-  padding: 1px 3px;
+  min-height: 16px;
+  min-width: 18px;
+  padding: 0 3px;
   font-size: 0.8em;
 }
 button.mt-plugin-button image { -gtk-icon-size: 13px; }
+/* Botón con texto: una etiqueta de estado, con el fondo del color de su tono. */
+button.mt-plugin-text {
+  padding: 0 4px;
+  min-height: 14px;
+  border-radius: 3px;
+  background-color: alpha(@mt_dim, 0.22);
+}
+button.mt-plugin-text label {
+  font-size: 0.86em;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+button.mt-plugin-text.t-ok { background-color: alpha(#3fb950, 0.2); }
+button.mt-plugin-text.t-warn { background-color: alpha(#d29922, 0.2); }
+button.mt-plugin-text.t-danger { background-color: alpha(#f0554c, 0.2); }
+button.mt-plugin-text.t-info { background-color: alpha(#2684ff, 0.22); }
+button.mt-plugin-text.t-muted { background-color: transparent; }
+button.mt-plugin-text:hover { opacity: 0.8; }
+button.mt-plugin-button.t-ok { color: #3fb950; }
+button.mt-plugin-button.t-warn { color: #d29922; }
+button.mt-plugin-button.t-danger { color: #f0554c; }
+button.mt-plugin-button.t-info { color: #2684ff; }
+button.mt-plugin-button.t-muted { color: @mt_dim; }
+.mt-plugin-badge.t-danger { color: #f0554c; }
+.mt-plugin-badge.t-info { color: #2684ff; }
+.mt-archived-link {
+    font-size: 0.82em;
+    font-weight: normal;
+    opacity: 0.6;
+    min-height: 0;
+    padding: 2px 8px;
+}
+.mt-archived-link:hover {
+    opacity: 1;
+}
 .mt-archived .mt-session-name {
   color: @mt_dim;
   font-style: italic;

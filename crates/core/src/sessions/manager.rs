@@ -23,6 +23,17 @@ pub struct SessionView {
     pub agent: Option<AgentState>,
 }
 
+/// Una sesión apagada y cuándo se usó por última vez.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleSession {
+    pub id: String,
+    pub name: String,
+    pub project_id: Option<i64>,
+    pub group_id: Option<i64>,
+    /// Segundos Unix.
+    pub last_used: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub groups: Vec<Group>,
@@ -252,9 +263,75 @@ impl SessionManager {
         self.db.move_session(id, group_id)
     }
 
-    /// Archiva o recupera una sesión. Archivar no toca el proceso.
+    /// Archiva o recupera una sesión. Archivar apaga su proceso: una sesión
+    /// que no se ve no debe seguir gastando memoria. Recuperarla la deja
+    /// apagada, lista para encenderla.
     pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+        if archived {
+            let session = self.db.session(id)?;
+            self.backend.kill_session(&session.backend_id)?;
+        }
         self.db.set_session_archived(id, archived)
+    }
+
+    /// Apunta como usadas ahora las sesiones cuyo proceso sigue vivo. Hay que
+    /// llamarlo de vez en cuando: es lo que permite saber después cuánto
+    /// lleva apagada una sesión.
+    pub fn mark_alive(&self, snapshot: &Snapshot, now: i64) -> Result<()> {
+        let alive: Vec<String> = snapshot
+            .sessions
+            .iter()
+            .filter(|v| matches!(v.liveness, Liveness::Alive { .. }))
+            .map(|v| v.session.id.clone())
+            .collect();
+        self.db.touch_sessions_active(&alive, now)
+    }
+
+    /// Sesiones apagadas y sin archivar, con su último uso, de la más antigua
+    /// a la más reciente. Si el backend no respondió no devuelve ninguna: no
+    /// se sabe cuáles están apagadas de verdad.
+    pub fn idle_sessions(&self, snapshot: &Snapshot) -> Result<Vec<IdleSession>> {
+        if snapshot.backend_error.is_some() {
+            return Ok(Vec::new());
+        }
+        let used = self.db.sessions_last_used()?;
+        let mut idle: Vec<IdleSession> = snapshot
+            .sessions
+            .iter()
+            .filter(|v| !v.session.archived && !matches!(v.liveness, Liveness::Alive { .. }))
+            .filter_map(|v| {
+                Some(IdleSession {
+                    id: v.session.id.clone(),
+                    name: v.session.name.clone(),
+                    project_id: v.session.project_id,
+                    group_id: v.session.group_id,
+                    last_used: *used.get(&v.session.id)?,
+                })
+            })
+            .collect();
+        idle.sort_by(|a, b| a.last_used.cmp(&b.last_used).then_with(|| a.name.cmp(&b.name)));
+        Ok(idle)
+    }
+
+    /// De las sesiones apagadas, las que han superado el plazo de archivado de
+    /// su proyecto, o el general si el proyecto no fija uno. Con plazo cero no
+    /// se archiva nada.
+    pub fn overdue_sessions(&self, snapshot: &Snapshot, general_days: u32, now: i64) -> Result<Vec<IdleSession>> {
+        let days_of = |project: Option<i64>| {
+            project
+                .and_then(|id| snapshot.projects.iter().find(|p| p.id == id))
+                .map(|p| p.archive_days)
+                .filter(|days| *days > 0)
+                .unwrap_or(general_days)
+        };
+        Ok(self
+            .idle_sessions(snapshot)?
+            .into_iter()
+            .filter(|idle| {
+                let days = i64::from(days_of(idle.project_id));
+                days > 0 && now - idle.last_used >= days * 86_400
+            })
+            .collect())
     }
 
     pub fn set_profile(&self, id: &str, profile: Option<&str>) -> Result<()> {
@@ -526,6 +603,66 @@ mod tests {
         drop(state);
         manager.set_archived(&session.id, true).expect("archiva");
         assert!(manager.snapshot().expect("estado").sessions[0].session.archived);
+    }
+
+    #[test]
+    fn idle_sessions_are_archived_after_their_term_and_archiving_stops_them() {
+        let (manager, backend) = manager();
+        let project = manager
+            .db()
+            .create_project(crate::model::NewProject {
+                name: "Tickets".into(),
+                path: std::env::temp_dir(),
+                archive_days: 10,
+                ..crate::model::NewProject::default()
+            })
+            .expect("proyecto");
+        let mut ticket = new_session(SessionKind::Claude);
+        ticket.name = "Ticket".into();
+        ticket.project_id = Some(project.id);
+        let ticket = manager.create_session(ticket).expect("crea");
+        let mut loose = new_session(SessionKind::Claude);
+        loose.name = "Suelta".into();
+        let loose = manager.create_session(loose).expect("crea");
+        let alive = manager.create_session(new_session(SessionKind::Claude)).expect("crea");
+        let now = crate::now_unix();
+        const DAY: i64 = 86_400;
+
+        // Con todo encendido no hay nada que archivar, pase el tiempo que pase.
+        let snapshot = manager.snapshot().expect("estado");
+        assert!(manager.overdue_sessions(&snapshot, 1, now + 100 * DAY).expect("plazo").is_empty());
+
+        manager.stop(&ticket.id).expect("apaga");
+        manager.stop(&loose.id).expect("apaga");
+        let snapshot = manager.snapshot().expect("estado");
+        let idle: Vec<_> = manager.idle_sessions(&snapshot).expect("apagadas").into_iter().map(|i| i.name).collect();
+        assert_eq!(idle, vec!["Suelta", "Ticket"]);
+
+        let overdue = |general: u32, days: i64| -> Vec<String> {
+            let found = manager.overdue_sessions(&snapshot, general, now + days * DAY + 60).expect("plazo");
+            found.into_iter().map(|i| i.name).collect()
+        };
+        // El proyecto manda sobre el plazo general, y sin plazo no se archiva.
+        assert!(overdue(0, 9).is_empty());
+        assert_eq!(overdue(0, 10), vec!["Ticket"]);
+        assert_eq!(overdue(3, 5), vec!["Suelta"]);
+        assert_eq!(overdue(3, 10), vec!["Suelta", "Ticket"]);
+
+        // Una sesión vista viva más tarde cuenta su plazo desde entonces.
+        manager.mark_alive(&snapshot, now + 50 * DAY).expect("apunta");
+        manager.stop(&alive.id).expect("apaga");
+        let later = manager.snapshot().expect("estado");
+        let found = manager.overdue_sessions(&later, 3, now + 51 * DAY).expect("plazo");
+        assert!(found.iter().all(|i| i.id != alive.id));
+        assert_eq!(found.len(), 2);
+
+        // Archivar apaga el proceso.
+        let running = manager.create_session(new_session(SessionKind::Claude)).expect("crea");
+        let before = backend.0.borrow().sessions.len();
+        manager.set_archived(&running.id, true).expect("archiva");
+        assert_eq!(backend.0.borrow().sessions.len(), before - 1);
+        manager.set_archived(&running.id, false).expect("recupera");
+        assert_eq!(backend.0.borrow().sessions.len(), before - 1);
     }
 
     #[test]

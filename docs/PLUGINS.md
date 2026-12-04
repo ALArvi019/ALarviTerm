@@ -107,8 +107,9 @@ Salida:
 | Campo | Significado |
 | --- | --- |
 | `badge` | Etiqueta corta junto al nombre de la sesión. |
-| `tone` | Color de la etiqueta: `ok`, `warn` o `muted`. |
+| `tone` | Color de la etiqueta: `ok` verde, `warn` ámbar, `danger` rojo, `info` azul o `muted` apagado. |
 | `timer_since` | Segundos Unix desde los que corre un cronómetro. La aplicación lo hace avanzar sola, sin volver a preguntar. |
+| `order` | Número entero que ordena la sesión dentro de su grupo: las de número menor van antes y las que no lo dan, al final. Las sesiones encendidas siguen yendo por delante de las apagadas, y a igualdad se respeta el orden elegido en los ajustes. |
 | `tooltip` | Texto de ayuda de la etiqueta y del cronómetro. |
 | `actions` | Acciones para esa sesión. Como mucho 12. |
 | `panel` | Lista que se enseña en la columna derecha cuando la sesión está a la vista. Lleva un `title` y hasta 200 `items`. |
@@ -120,8 +121,13 @@ De cada acción:
 | --- | --- |
 | `id` | Identificador. Letras sin tilde, números, guion y guion bajo, hasta 48 caracteres. Obligatorio. |
 | `label` | Texto del menú y de la ayuda del botón. Obligatorio. |
-| `icon` | Nombre de un icono simbólico del tema, como `media-playback-start-symbolic`. |
+| `icon` | Nombre de un icono simbólico del tema, como `media-playback-start-symbolic`, o un fichero `.svg` o `.png` de la carpeta del complemento, como `logo.svg`. El fichero se enseña con sus propios colores. |
 | `button` | Con `true` la acción tiene además un botón en la fila de la sesión. Sin icono, el botón lleva el texto. |
+| `tone` | Color del botón, con los mismos valores que la etiqueta. No afecta a un icono de fichero. |
+| `text` | Texto corto, de hasta 24 letras, que el botón enseña en lugar del icono. Sirve para un dato que cambia, como un estado, y `label` queda como su ayuda. Se pinta en mayúsculas, como una etiqueta con el fondo del color de `tone`. |
+| `slot` | Nombre de la columna del botón. Dos acciones que nunca salen a la vez, como empezar y parar, comparten columna dando el mismo nombre. Sin él, cada acción tiene la suya. |
+
+Los datos de los complementos van en columnas: en todas las filas cada botón, el cronómetro y la etiqueta caen en el mismo sitio, y la sesión que no tiene alguno deja el hueco. Las columnas siguen el orden de los complementos y, dentro de cada uno, botones, cronómetro y etiqueta.
 
 De cada elemento de `panel`:
 
@@ -157,6 +163,13 @@ Salida:
 | `ok` | Si la acción salió bien. |
 | `message` | Texto que se muestra un momento al pie de la ventana. |
 | `open_url` | Dirección que abrir en el navegador. Solo se aceptan `http` y `https`. |
+| `menu` | Lista de opciones, cada una con `id` y `label`, para cuando la acción necesita que el usuario elija. La aplicación las enseña en un menú junto a la sesión y la elegida se ejecuta como otra acción, con ese `id`, sobre la misma sesión. |
+
+Un ejemplo de respuesta con menú, para cambiar el estado de una tarea:
+
+```json
+{ "ok": true, "menu": [ { "id": "mover-2", "label": "Pasar a En curso" }, { "id": "mover-3", "label": "Pasar a Hecho" } ] }
+```
 
 Después de cada acción la aplicación vuelve a pedir el estado, así que los botones y el cronómetro se actualizan al momento.
 

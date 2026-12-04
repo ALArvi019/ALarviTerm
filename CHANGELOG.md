@@ -6,6 +6,15 @@ Todos los cambios relevantes de ALarviTerm se anotan aquí. El formato sigue [Ke
 
 ### Añadido
 
+* Añadir a la pestaña de código, con el clic derecho, cualquier carpeta que sea un repositorio de git, y quitarla después.
+* En el panel lateral, las sesiones apagadas bajan solas al final de su grupo y las encendidas quedan arriba.
+* Una acción de un complemento puede responder con un menú de opciones, con el campo `menu`, y la elegida se ejecuta como otra acción.
+* Un complemento puede ordenar las sesiones dentro de su grupo, con el campo `order`.
+* Los botones que un complemento pone en la fila de una sesión pueden llevar un texto corto, con el campo `text`, para enseñar un dato que cambia.
+* Ampliar y reducir el texto de los terminales con `Ctrl` y `+`, `Ctrl` y `-`, y `Ctrl+0` para volver al tamaño normal.
+* Archivado automático de las sesiones apagadas que superan un plazo sin uso, general o por proyecto. Desactivado de fábrica.
+* Limpieza en bloque de sesiones inactivas, lista de archivadas para recuperarlas y botón para deshacer un archivado.
+* Al crear una sesión con un nombre que ya existe en esa carpeta, pregunta si continuar la existente o crear otra.
 * Continuar una conversación de Claude Code de cualquier carpeta como sesión suelta, sin proyecto, con `Ctrl+Mayús+H`.
 * Atajo `Ctrl+Mayús+O` para abrir un terminal en un panel nuevo al lado, en la carpeta de la sesión actual.
 * Botón en la pestaña de código para plegar todo o desplegar de una vez todos los repositorios con cambios.
@@ -33,6 +42,9 @@ Todos los cambios relevantes de ALarviTerm se anotan aquí. El formato sigue [Ke
 
 ### Cambiado
 
+* En la barra lateral, los botones, el cronómetro y la etiqueta de los complementos van en columnas fijas, en la segunda línea de cada fila, y el nombre de la sesión ocupa todo el ancho.
+* Los botones de los complementos admiten color, columna compartida e icono propio en un fichero.
+* Archivar una sesión ahora también la apaga, para que no siga gastando memoria sin verse.
 * En la comparación de código las dos mitades se desplazan a la par en los dos sentidos, y una barra de marcas señala y lleva a cada bloque de cambios.
 * El árbol de código lleva iconos por tipo de fichero, fondo verde o rojo para lo nuevo y lo borrado, filas más juntas y flechas más grandes.
 * Las recargas por eventos de las sesiones se espacian y git y el consumo de la sesión se consultan como mucho cada cuatro segundos. Con cinco sesiones emitiendo cien eventos por segundo la aplicación pasa del 10 % al 2,6 % de un núcleo.
@@ -43,6 +55,7 @@ Todos los cambios relevantes de ALarviTerm se anotan aquí. El formato sigue [Ke
 * Los colores de Claude Code se veían reducidos a 256 dentro de la aplicación. Ahora las sesiones reciben color de 24 bits.
 * Cierre inesperado al retirar un terminal mientras su proceso terminaba.
 * El instalador ya no sobrescribe en el sitio la biblioteca de terminal de una instancia abierta.
+* Con complementos cargados, el menú contextual tardaba cada vez más en abrirse cuanto más tiempo llevaba abierta la aplicación, hasta varios segundos. Las filas ya no se rehacen cuando un refresco no trae nada nuevo, y sus botones no dejan rastro al sustituirse.
 
 ## [0.1.0] 2026-11-21
 

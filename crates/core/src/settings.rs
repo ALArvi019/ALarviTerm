@@ -164,6 +164,9 @@ pub struct Settings {
     pub default_model: String,
     /// Argumentos que propone el formulario de sesión nueva para Claude Code.
     pub default_args: String,
+    /// Días sin uso tras los que una sesión apagada se archiva sola. Cero: nunca.
+    /// Un proyecto puede fijar su propio plazo.
+    pub archive_days: u32,
     /// Tema de Claude Code para las sesiones de ALarviTerm. Vacío: el del usuario.
     pub claude_theme: String,
     pub footer_git: bool,
@@ -182,6 +185,9 @@ pub struct Settings {
     pub default_profile: String,
 }
 
+/// Plazo más largo que se admite para el archivado automático.
+pub const MAX_ARCHIVE_DAYS: u32 = 3650;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -192,6 +198,7 @@ impl Default for Settings {
             shell: String::new(),
             default_model: String::new(),
             default_args: String::new(),
+            archive_days: 0,
             claude_theme: String::new(),
             footer_git: true,
             footer_model: true,
@@ -237,6 +244,10 @@ impl Settings {
             shell: text("shell").unwrap_or_default(),
             default_model: text("default_model").unwrap_or_default(),
             default_args: text("default_args").unwrap_or_default(),
+            archive_days: value
+                .get("archive_days")
+                .and_then(Value::as_u64)
+                .map_or(default.archive_days, |n| n.min(MAX_ARCHIVE_DAYS as u64) as u32),
             claude_theme: text("claude_theme").unwrap_or_default(),
             footer_git: flag("footer_git", default.footer_git),
             footer_model: flag("footer_model", default.footer_model),
@@ -265,6 +276,7 @@ impl Settings {
             "shell": self.shell,
             "default_model": self.default_model,
             "default_args": self.default_args,
+            "archive_days": self.archive_days,
             "claude_theme": self.claude_theme,
             "footer_git": self.footer_git,
             "footer_model": self.footer_model,
@@ -359,6 +371,7 @@ mod tests {
             shell: "/bin/bash".into(),
             default_model: "opus".into(),
             default_args: "--verbose".into(),
+            archive_days: 45,
             claude_theme: "custom:limpio".into(),
             footer_git: false,
             footer_model: true,

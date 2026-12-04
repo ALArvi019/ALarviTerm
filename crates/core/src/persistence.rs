@@ -63,6 +63,9 @@ const MIGRATIONS: &[&str] = &["
     ALTER TABLE projects ADD COLUMN account TEXT NOT NULL DEFAULT '';
 ", "
     ALTER TABLE projects ADD COLUMN image TEXT NOT NULL DEFAULT '';
+", "
+    ALTER TABLE projects ADD COLUMN archive_days INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN last_active_at INTEGER;
 "];
 
 pub struct Database {
@@ -267,6 +270,25 @@ impl Database {
         )
     }
 
+    /// Apunta que estas sesiones tenían su proceso vivo en `when`.
+    pub fn touch_sessions_active(&self, ids: &[String], when: i64) -> Result<()> {
+        let mut stmt = self.conn.prepare("UPDATE sessions SET last_active_at = ?1 WHERE id = ?2")?;
+        for id in ids {
+            stmt.execute(params![when, id])?;
+        }
+        Ok(())
+    }
+
+    /// Último uso conocido de cada sesión: cuando se creó, se abrió o se vio
+    /// viva por última vez, lo más reciente.
+    pub fn sessions_last_used(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, MAX(created_at, COALESCE(last_opened_at, 0), COALESCE(last_active_at, 0)) FROM sessions",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_session_archived(&self, id: &str, archived: bool) -> Result<()> {
         self.expect_one(
             self.conn.execute(
@@ -367,7 +389,7 @@ impl Database {
 
     pub fn projects(&self) -> Result<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, path, color, icon, env, startup, position, account, image
+            "SELECT id, name, path, color, icon, env, startup, position, account, image, archive_days
              FROM projects ORDER BY position, id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -385,6 +407,7 @@ impl Database {
                     position: row.get(7)?,
                     account: row.get(8)?,
                     image: row.get(9)?,
+                    archive_days: row.get(10)?,
                 },
                 env,
             ))
@@ -410,8 +433,9 @@ impl Database {
             |r| r.get(0),
         )?;
         self.conn.execute(
-            "INSERT INTO projects (name, path, color, icon, env, startup, position, created_at, account, image)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO projects (name, path, color, icon, env, startup, position, created_at, account, image,
+             archive_days)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 new.name,
                 new.path.to_string_lossy(),
@@ -423,6 +447,7 @@ impl Database {
                 crate::now_unix(),
                 new.account,
                 new.image,
+                new.archive_days,
             ],
         )?;
         Ok(Project {
@@ -435,6 +460,7 @@ impl Database {
             startup: new.startup,
             account: new.account,
             image: new.image,
+            archive_days: new.archive_days,
             position,
         })
     }
@@ -444,7 +470,7 @@ impl Database {
         self.expect_one(
             self.conn.execute(
                 "UPDATE projects SET name = ?1, path = ?2, color = ?3, icon = ?4, env = ?5, startup = ?6,
-                 account = ?8, image = ?9
+                 account = ?8, image = ?9, archive_days = ?10
                  WHERE id = ?7",
                 params![
                     new.name,
@@ -456,6 +482,7 @@ impl Database {
                     id,
                     new.account,
                     new.image,
+                    new.archive_days,
                 ],
             )?,
             || format!("proyecto {id}"),
@@ -663,6 +690,7 @@ mod tests {
             startup: " nvm use 20 ".into(),
             account: "  Mi   empresa ".into(),
             image: String::new(),
+            archive_days: 0,
         };
         let project = db.create_project(new.clone()).expect("crea");
         assert_eq!(project.name, "Tienda");
