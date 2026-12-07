@@ -57,6 +57,29 @@ enum Duplicate {
     Conversation { id: String, modified: i64, open: bool },
 }
 
+/// Sesión de Claude Code que otro programa pide abrir, con `alarviterm --session`.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalOpen {
+    pub name: String,
+    /// Carpeta de la sesión. Sin ella solo se busca una que ya exista.
+    pub cwd: Option<std::path::PathBuf>,
+    /// Grupo, por su nombre. Si no existe se crea.
+    pub group: Option<String>,
+    /// Proyecto, por su nombre.
+    pub project: Option<String>,
+    /// Texto con el que empieza la conversación si la sesión se crea.
+    pub prompt: Option<String>,
+}
+
+/// Qué se hizo con la petición de fuera y con qué sesión.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalDone {
+    /// `opened`, `started`, `resumed` o `created`.
+    pub action: &'static str,
+    pub id: String,
+    pub name: String,
+}
+
 /// De qué sesiones se ofrece la limpieza en bloque.
 #[derive(Clone, Copy)]
 enum IdleScope {
@@ -633,6 +656,116 @@ impl MainWindow {
 
     pub fn present(&self) {
         self.0.window.present();
+    }
+
+    /// Abre la sesión de Claude Code que pide otro programa. Si ya existe se
+    /// enseña, encendiéndola con su conversación si estaba apagada. Si no, se
+    /// crea. El error vuelve como texto para quien lo pidió.
+    pub fn open_external(&self, request: ExternalOpen) -> Result<ExternalDone, String> {
+        let wanted = request.name.trim().to_lowercase();
+        if wanted.is_empty() {
+            return Err("la sesión necesita un nombre".into());
+        }
+        // Lo que haya cambiado fuera desde el último repaso tiene que contar.
+        self.reload(false);
+        let existing = {
+            let snapshot = self.0.snapshot.borrow();
+            let mut found: Vec<&SessionView> = snapshot
+                .sessions
+                .iter()
+                .filter(|v| v.session.kind == SessionKind::Claude && v.session.name.trim().to_lowercase() == wanted)
+                .filter(|v| request.cwd.as_ref().is_none_or(|cwd| v.session.cwd == *cwd))
+                .collect();
+            // Si hay varias, antes la que está a la vista que una archivada.
+            found.sort_by_key(|v| v.session.archived);
+            found.first().map(|v| (*v).clone())
+        };
+        if let Some(view) = existing {
+            return self.show_external(&view);
+        }
+
+        let cwd = request.cwd.ok_or_else(|| format!("no hay ninguna sesión «{}» y falta la carpeta para crearla", request.name.trim()))?;
+        let project_id = match request.project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            None => None,
+            Some(project) => {
+                let snapshot = self.0.snapshot.borrow();
+                let found = snapshot.projects.iter().find(|p| p.name.trim().eq_ignore_ascii_case(project));
+                Some(found.ok_or_else(|| format!("no existe el proyecto «{project}»"))?.id)
+            }
+        };
+        let (model, extra_args) = {
+            let settings = self.0.settings.borrow();
+            (Some(settings.default_model.clone()).filter(|m| !m.is_empty()), settings.default_args.clone())
+        };
+        let mut new = NewSession {
+            name: request.name.trim().to_string(),
+            group_id: None,
+            kind: SessionKind::Claude,
+            cwd,
+            model,
+            extra_args,
+            env: Vec::new(),
+            project_id,
+            resume: None,
+            prompt: request.prompt,
+        };
+        if !new.cwd.is_dir() {
+            return Err(format!("el directorio {} no existe", new.cwd.display()));
+        }
+        // Una conversación guardada con ese nombre se retoma en vez de empezar otra.
+        let mut action = "created";
+        match self.duplicate_of(&new) {
+            Some(Duplicate::Session(id)) => {
+                let view = self.view(&id).ok_or("la sesión ya no existe")?;
+                return self.show_external(&view);
+            }
+            Some(Duplicate::Conversation { open: true, .. }) => {
+                return Err(format!("la conversación «{}» está abierta en otro terminal", new.name));
+            }
+            Some(Duplicate::Conversation { id, .. }) => {
+                new.resume = Some(id);
+                new.prompt = None;
+                action = "resumed";
+            }
+            None => {}
+        }
+        // El grupo se crea lo último, para no dejarlo vacío si algo de lo anterior falla.
+        if let Some(group) = request.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+            let known = self.0.snapshot.borrow().groups.iter().find(|g| g.name.trim().eq_ignore_ascii_case(group)).map(|g| g.id);
+            new.group_id = Some(match known {
+                Some(id) => id,
+                None => self.0.manager.borrow().db().create_group(group).map_err(|e| e.to_string())?.id,
+            });
+        }
+        let session = self.0.manager.borrow().create_session(new).map_err(|e| e.to_string())?;
+        self.reload(false);
+        self.open_session(&session.id);
+        self.present();
+        Ok(ExternalDone { action, id: session.id, name: session.name })
+    }
+
+    /// Enseña una sesión que ya existe: la recupera si estaba archivada y la
+    /// enciende con su conversación si estaba apagada.
+    fn show_external(&self, view: &SessionView) -> Result<ExternalDone, String> {
+        let id = &view.session.id;
+        let manager = || self.0.manager.borrow();
+        if view.session.archived {
+            let now = alarviterm_core::now_unix();
+            manager().db().touch_sessions_active(std::slice::from_ref(id), now).map_err(|e| e.to_string())?;
+            manager().set_archived(id, false).map_err(|e| e.to_string())?;
+        }
+        let action = if view.liveness.is_alive() {
+            "opened"
+        } else {
+            self.drop_terminal(id);
+            self.0.detached.borrow_mut().remove(id);
+            manager().relaunch(id, Resume::ContinueLatest).map_err(|e| e.to_string())?;
+            "started"
+        };
+        self.reload(false);
+        self.open_session(id);
+        self.present();
+        Ok(ExternalDone { action, id: id.clone(), name: view.session.name.clone() })
     }
 
     fn weak(&self) -> Weak<Inner> {
@@ -2099,6 +2232,7 @@ impl MainWindow {
             // El terminal nace en el mismo proyecto, con su entorno.
             project_id: current.and_then(|v| v.session.project_id),
             resume: None,
+            prompt: None,
         };
         if let Some(session) = self.run(|m| m.create_session(new)) {
             self.reload(false);
@@ -2402,6 +2536,38 @@ impl MainWindow {
             if this.run(|m| m.move_to_group(id, group_id)).is_some() {
                 this.reload(false);
             }
+        });
+
+        self.add_action("marked-start", |this| this.start_views("La selección", this.marked_views()));
+        self.add_action("marked-stop", |this| {
+            this.stop_views("La selección", "Apagar las sesiones seleccionadas", this.marked_views())
+        });
+        self.add_action("marked-archive", |this| {
+            let ids = this.marked_views().into_iter().filter(|v| !v.session.archived).map(|v| v.session.id);
+            this.archive_sessions(ids.collect(), false);
+        });
+        self.add_action("marked-unarchive", |this| {
+            let ids = this.marked_views().into_iter().filter(|v| v.session.archived).map(|v| v.session.id);
+            this.recover_sessions(ids.collect(), false);
+        });
+        self.add_action("marked-delete", |this| this.delete_sessions(this.marked_views()));
+        // El destino es el grupo, o nada para dejarlas sin grupo.
+        self.add_target_action("marked-move", |this, group| {
+            let group_id = group.parse::<i64>().ok();
+            for id in this.0.sidebar.marked() {
+                this.run(|m| m.move_to_group(&id, group_id));
+            }
+            this.reload(false);
+        });
+        self.add_target_action("marked-project", |this, project| {
+            let project_id = project.parse().ok();
+            for id in this.0.sidebar.marked() {
+                this.run(|m| m.set_project(&id, project_id));
+            }
+            this.reload(false);
+            this.0.toasts.add_toast(adw::Toast::new(
+                "El entorno del proyecto se aplicará cuando las sesiones se reinicien",
+            ));
         });
 
         type Pick = fn(i64) -> Batch;
@@ -3078,6 +3244,7 @@ impl MainWindow {
             env: Vec::new(),
             project_id: Some(project.id),
             resume: None,
+            prompt: None,
         };
         if let Some(session) = self.run(|m| m.create_session(new)) {
             self.reload(false);
@@ -3151,6 +3318,39 @@ impl MainWindow {
             on_menu((x, y));
         });
         inner.sidebar.list.add_controller(right_click);
+
+        // Mayús y clic marca un tramo de sesiones, Ctrl y clic suma o quita
+        // una. Un clic a secas deshace la marca y abre la sesión, como siempre.
+        let mark_click = gtk::GestureClick::new();
+        mark_click.set_button(gdk::BUTTON_PRIMARY);
+        mark_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let on_mark = self.handler(|this, (id, until): (Option<String>, bool)| {
+            let sidebar = &this.0.sidebar;
+            match id {
+                Some(id) if until => sidebar.mark_until(&id),
+                Some(id) => sidebar.toggle_mark(&id),
+                None => sidebar.clear_marks(),
+            }
+        });
+        let weak = self.weak();
+        mark_click.connect_pressed(move |gesture, _, _, y| {
+            let state = gesture.current_event_state();
+            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+            let control = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let session = weak.upgrade().and_then(|inner| match inner.sidebar.target_at(y) {
+                Some(RowTarget::Session(id)) => Some(id),
+                _ => None,
+            });
+            match session {
+                Some(id) if shift || control => {
+                    // El clic se queda aquí: ni abre la sesión ni empieza un arrastre.
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    on_mark((Some(id), shift));
+                }
+                _ => on_mark((None, false)),
+            }
+        });
+        inner.sidebar.list.add_controller(mark_click);
 
         // Doble clic: la sesión ya se abrió con el primero, ahora ocupa todo.
         let double_click = gtk::GestureClick::new();
@@ -3399,6 +3599,13 @@ impl MainWindow {
         let menu = gio::Menu::new();
         match self.0.sidebar.target_at(y) {
             Some(RowTarget::Session(id)) => {
+                let marked = self.0.sidebar.marked();
+                if marked.len() > 1 && marked.contains(&id) {
+                    self.fill_marked_menu(&menu, &marked);
+                    self.0.sidebar.show_menu(&menu, x, y, started);
+                    return;
+                }
+                self.0.sidebar.clear_marks();
                 let Some(view) = self.view(&id) else { return };
                 let open = gio::Menu::new();
                 open.append_item(&sidebar::menu_item(
@@ -3558,6 +3765,72 @@ impl MainWindow {
             }
         }
         self.0.sidebar.show_menu(&menu, x, y, started);
+    }
+
+    /// Menú de varias sesiones marcadas: solo lo que tiene sentido hacer con
+    /// todas a la vez.
+    fn fill_marked_menu(&self, menu: &gio::Menu, marked: &[String]) {
+        let views: Vec<SessionView> = marked.iter().filter_map(|id| self.view(id)).collect();
+        let running = views.iter().filter(|v| v.liveness.is_alive()).count();
+        let archived = views.iter().filter(|v| v.session.archived).count();
+
+        let process = gio::Menu::new();
+        if running < views.len() {
+            process.append_item(&sidebar::plain_item("Encender las paradas", "win.marked-start"));
+        }
+        if running > 0 {
+            process.append_item(&sidebar::plain_item("Apagar las que están en marcha", "win.marked-stop"));
+        }
+        menu.append_section(Some(&format!("{} sesiones seleccionadas", views.len())), &process);
+
+        let edit = gio::Menu::new();
+        let groups = gio::Menu::new();
+        let snapshot = self.0.snapshot.borrow();
+        for group in &snapshot.groups {
+            if views.iter().any(|v| v.session.group_id != Some(group.id)) {
+                groups.append_item(&sidebar::menu_item(&group.name, "win.marked-move", &group.id.to_string()));
+            }
+        }
+        if views.iter().any(|v| v.session.group_id.is_some()) {
+            groups.append_item(&sidebar::menu_item("Sin grupo", "win.marked-move", ""));
+        }
+        if groups.n_items() > 0 {
+            edit.append_submenu(Some("Mover a"), &groups);
+        }
+        if !snapshot.projects.is_empty() {
+            let choose = gio::Menu::new();
+            for project in &snapshot.projects {
+                if views.iter().any(|v| v.session.project_id != Some(project.id)) {
+                    choose.append_item(&sidebar::menu_item(
+                        &projects::label(project),
+                        "win.marked-project",
+                        &project.id.to_string(),
+                    ));
+                }
+            }
+            if views.iter().any(|v| v.session.project_id.is_some()) {
+                choose.append_item(&sidebar::menu_item("Ninguno", "win.marked-project", ""));
+            }
+            edit.append_submenu(Some("Proyecto"), &choose);
+        }
+        if edit.n_items() > 0 {
+            menu.append_section(None, &edit);
+        }
+
+        let danger = gio::Menu::new();
+        if archived < views.len() {
+            danger.append_item(&sidebar::plain_item("Archivar", "win.marked-archive"));
+        }
+        if archived > 0 {
+            danger.append_item(&sidebar::plain_item("Desarchivar", "win.marked-unarchive"));
+        }
+        danger.append_item(&sidebar::plain_item("Eliminar", "win.marked-delete"));
+        menu.append_section(None, &danger);
+    }
+
+    /// Las sesiones marcadas en la barra lateral, con su estado de ahora.
+    fn marked_views(&self) -> Vec<SessionView> {
+        self.0.sidebar.marked().iter().filter_map(|id| self.view(id)).collect()
     }
 
     fn new_session_dialog(&self, group_id: Option<i64>) {
@@ -3871,6 +4144,7 @@ impl MainWindow {
                 env: Vec::new(),
                 project_id,
                 resume: Some(conversation),
+                prompt: None,
             };
             if let Some(session) = self.run(|m| m.create_session(new)) {
                 first.get_or_insert(session.id);
@@ -3997,6 +4271,10 @@ impl MainWindow {
     /// Claude Code retoman cada una su conversación.
     fn start_sessions(&self, which: Batch) {
         let (name, sessions) = self.batch(which);
+        self.start_views(&name, sessions);
+    }
+
+    fn start_views(&self, name: &str, sessions: Vec<SessionView>) {
         let stopped: Vec<SessionView> = sessions.into_iter().filter(|v| !v.liveness.is_alive()).collect();
         if stopped.is_empty() {
             self.toast(&format!("{name} no tiene sesiones paradas"));
@@ -4020,6 +4298,10 @@ impl MainWindow {
     /// la lista y se arrancan después con su conversación.
     fn stop_sessions(&self, which: Batch) {
         let (name, sessions) = self.batch(which);
+        self.stop_views(&name, &format!("Apagar las sesiones de {name}"), sessions);
+    }
+
+    fn stop_views(&self, name: &str, heading: &str, sessions: Vec<SessionView>) {
         let running: Vec<String> = sessions
             .into_iter()
             .filter(|v| v.liveness.is_alive())
@@ -4043,7 +4325,7 @@ impl MainWindow {
         );
         let dialog = dialogs::confirm(
             &self.0.window,
-            &format!("Apagar las sesiones de {name}"),
+            heading,
             &body,
             "Apagar todas",
             true,
@@ -4076,6 +4358,43 @@ impl MainWindow {
         } else {
             stop(());
         }
+    }
+
+    /// Elimina varias sesiones tras una sola confirmación que las nombra.
+    fn delete_sessions(&self, sessions: Vec<SessionView>) {
+        if sessions.is_empty() {
+            return;
+        }
+        const NAMED: usize = 12;
+        let mut names: Vec<String> = sessions.iter().take(NAMED).map(|v| format!("«{}»", v.session.name)).collect();
+        if sessions.len() > NAMED {
+            names.push(format!("y {} más", sessions.len() - NAMED));
+        }
+        let running = sessions.iter().filter(|v| v.liveness.is_alive()).count();
+        let processes = match running {
+            0 => String::new(),
+            1 => " Hay 1 en marcha y su proceso se terminará.".to_string(),
+            n => format!(" Hay {n} en marcha y sus procesos se terminarán."),
+        };
+        let body = format!("Desaparecerán de la lista: {}.{processes}", names.join(", "));
+        let count = sessions.len();
+        let ids: Vec<String> = sessions.into_iter().map(|v| v.session.id).collect();
+        let delete = self.handler(move |this, ()| {
+            for id in &ids {
+                this.drop_terminal(id);
+                this.run(|m| m.delete(id));
+            }
+            this.reload(true);
+        });
+        let dialog = dialogs::confirm(
+            &self.0.window,
+            &format!("Eliminar {count} sesiones"),
+            &body,
+            "Eliminar todas",
+            true,
+            move || delete(()),
+        );
+        self.refocus_after(&dialog);
     }
 
     fn delete_session(&self, id: &str) {

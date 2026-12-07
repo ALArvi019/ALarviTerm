@@ -26,6 +26,7 @@ Hace falta Rust 1.85 o posterior, que se instala con [rustup](https://rustup.rs)
 
 * Crea sesiones de Claude Code o de shell en cualquier directorio, con nombre, grupo, modelo, argumentos y variables de entorno.
 * Muestra cada sesión en un terminal VTE completo: color verdadero, Unicode, ratón y aplicaciones a pantalla completa.
+* Abre los enlaces del terminal con un clic, como en una página: el puntero pasa a ser una mano al ponerse encima. Vale para las direcciones web y de correo, estén escritas en el texto o marcadas como enlace por el programa. Con Mayús pulsado el clic sigue siendo del programa, para seleccionar texto que empieza en un enlace.
 * Agrupa las sesiones en una barra lateral con grupos plegables, y permite reordenarlas arrastrando.
 * Divide la ventana en paneles, en horizontal y en vertical, sin límite fijo. Cada panel tiene pestañas.
 * Mueve sesiones entre paneles arrastrando su pestaña o su fila de la barra lateral. Soltar en un borde divide el panel hacia ese lado.
@@ -145,6 +146,33 @@ Con el botón derecho sobre una sesión o un grupo aparece su menú. Un clic en 
 Un clic en una sesión de la barra lateral la abre como pestaña en el panel con foco. Si ya está abierta en otro panel, lleva el foco allí. Una sesión se muestra en un solo panel a la vez.
 
 Las pestañas se reordenan arrastrándolas: al soltar una sobre otra queda a su izquierda o a su derecha, según la mitad en la que caiga. El clic derecho sobre una pestaña ofrece cerrarla, cerrar las demás, o cerrar las que tiene a un lado. Cerrar una pestaña no detiene la sesión.
+
+Para actuar sobre varias sesiones a la vez, márcalas en la barra lateral: Mayús y clic marca el tramo que va desde la sesión abierta hasta la pulsada, y Ctrl y clic suma o quita una. El clic derecho sobre cualquiera de las marcadas ofrece encender las paradas, apagar las que están en marcha, moverlas a otro grupo, cambiarlas de proyecto, archivarlas o eliminarlas. Eliminar y apagar piden una sola confirmación para todas. Un clic normal quita las marcas.
+
+### Abrir una sesión desde otro programa
+
+Otro programa, un guion o un lanzador pueden pedir a ALarviTerm la sesión de Claude Code de un nombre dado:
+
+```sh
+alarviterm --session NOMBRE --cwd CARPETA --group GRUPO --project PROYECTO --prompt "Texto inicial"
+```
+
+Solo `--session` es obligatorio. Lo que hace depende de lo que ya exista:
+
+* Si hay una sesión con ese nombre, y en esa carpeta si se indica, la enseña y trae la ventana al frente. Si estaba apagada la enciende con su conversación, y si estaba archivada la recupera.
+* Si no la hay pero Claude Code guarda una conversación con ese nombre en esa carpeta, crea la sesión retomando esa conversación.
+* Si no hay nada, crea la sesión en `--cwd`, con el modelo y los argumentos de los ajustes. El grupo se busca por su nombre y se crea si falta. El proyecto tiene que existir. `--prompt` es el texto con el que empieza la conversación, y solo se usa en este caso.
+
+El nombre no distingue mayúsculas. La respuesta sale por la salida estándar en una línea de JSON, y el código de salida es 0 si fue bien y 1 si no:
+
+```json
+{"ok":true,"action":"created","id":"fb4aff11f688","name":"NOMBRE"}
+{"ok":false,"error":"no existe el proyecto «Otro»"}
+```
+
+`action` vale `opened` si la sesión ya estaba en marcha, `started` si hubo que encenderla, `resumed` si se creó sobre una conversación guardada y `created` si es nueva.
+
+Con ALarviTerm abierto la orden vuelve enseguida. Con ALarviTerm cerrado, la orden lo arranca y pasa a ser la aplicación: escribe la respuesta y no termina hasta que se cierra la ventana, así que conviene lanzarla sin esperarla.
 
 Cerrar una pestaña no detiene la sesión: el proceso sigue en marcha y se puede volver a abrir desde la barra lateral. Para terminar el proceso está Detener, en el menú de la sesión.
 

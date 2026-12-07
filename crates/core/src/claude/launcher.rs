@@ -38,6 +38,21 @@ pub fn build_argv(
     hook_settings: Option<&Path>,
     startup: Option<&str>,
 ) -> Result<Vec<String>> {
+    build_first_argv(session, claude, shell, resume, hook_settings, startup, None)
+}
+
+/// Como `build_argv`, para el primer arranque de una sesión: `prompt` es el
+/// texto con el que empieza la conversación. Solo cuenta en una conversación
+/// nueva de Claude Code, nunca al retomar una.
+pub fn build_first_argv(
+    session: &Session,
+    claude: Option<&Path>,
+    shell: &str,
+    resume: &Resume,
+    hook_settings: Option<&Path>,
+    startup: Option<&str>,
+    prompt: Option<&str>,
+) -> Result<Vec<String>> {
     let startup = startup.map(str::trim).filter(|s| !s.is_empty());
     if startup.is_some_and(|s| s.contains('\0')) {
         return Err(Error::Invalid("el comando de inicio contiene un carácter nulo".into()));
@@ -77,6 +92,11 @@ pub fn build_argv(
                 inner.push(settings.to_string_lossy().into_owned());
             }
             inner.extend(extra);
+            if let Some(prompt) = prompt.map(str::trim).filter(|p| !p.is_empty() && *resume == Resume::Fresh) {
+                // Tras `--` va como texto aunque empiece por un guion.
+                inner.push("--".into());
+                inner.push(prompt.to_string());
+            }
             let joined = shlex::try_join(inner.iter().map(String::as_str)).map_err(|_| {
                 Error::Invalid("los argumentos contienen un carácter nulo".into())
             })?;
@@ -155,6 +175,19 @@ mod tests {
                 "hola mundo"
             ]
         );
+    }
+
+    #[test]
+    fn the_first_prompt_only_opens_a_new_conversation() {
+        let s = session(SessionKind::Claude, None, "--verbose");
+        let first = |resume: &Resume, prompt| {
+            build_first_argv(&s, Some(Path::new("/bin/claude")), "/bin/sh", resume, None, None, prompt).expect("válido")
+        };
+        let argv = first(&Resume::Fresh, Some(" -n es una opción "));
+        let inner = shlex::split(argv[2].strip_prefix("exec ").expect("prefijo exec")).expect("comillas");
+        assert_eq!(inner, ["/bin/claude", "--verbose", "--", "-n es una opción"]);
+        assert_eq!(first(&Resume::ContinueLatest, Some("hola"))[2], "exec /bin/claude --continue --verbose");
+        assert_eq!(first(&Resume::Fresh, Some("  "))[2], "exec /bin/claude --verbose");
     }
 
     #[test]

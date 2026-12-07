@@ -396,6 +396,8 @@ fn base_config(options: &TmuxOptions) -> String {
          set -g focus-events on\n\
          set -g default-terminal \"tmux-256color\"\n\
          set -as terminal-features \",xterm-256color:RGB\"\n\
+         # Deja pasar los enlaces que los programas marcan como tales.\n\
+         set -as terminal-features \",xterm-256color:hyperlinks\"\n\
          # Los programas deciden si usan color de 24 bits por esta variable. Sin\n\
          # ella reducen sus colores a la paleta de 256 y los temas se ven lavados.\n\
          set-environment -g COLORTERM truecolor\n\

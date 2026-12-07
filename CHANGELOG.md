@@ -10,6 +10,9 @@ Todos los cambios relevantes de ALarviTerm se anotan aquí. El formato sigue [Ke
 * En el panel lateral, las sesiones apagadas bajan solas al final de su grupo y las encendidas quedan arriba.
 * Una acción de un complemento puede responder con un menú de opciones, con el campo `menu`, y la elegida se ejecuta como otra acción.
 * Un complemento puede ordenar las sesiones dentro de su grupo, con el campo `order`.
+* Abrir o crear una sesión desde otro programa con `alarviterm --session NOMBRE`, que responde con una línea de JSON. Vale con la aplicación abierta o cerrada.
+* Marcar varias sesiones en la barra lateral, con Mayús y clic para un tramo y Ctrl y clic para sumar o quitar una, y actuar sobre todas desde el clic derecho: encenderlas, apagarlas, moverlas de grupo, cambiarlas de proyecto, archivarlas o eliminarlas.
+* Los enlaces del terminal se abren con un clic, sin tener que pulsar Ctrl, y el puntero pasa a ser una mano al ponerse encima. Con Mayús el clic sigue llegando al programa.
 * Los botones que un complemento pone en la fila de una sesión pueden llevar un texto corto, con el campo `text`, para enseñar un dato que cambia.
 * Ampliar y reducir el texto de los terminales con `Ctrl` y `+`, `Ctrl` y `-`, y `Ctrl+0` para volver al tamaño normal.
 * Archivado automático de las sesiones apagadas que superan un plazo sin uso, general o por proyecto. Desactivado de fábrica.

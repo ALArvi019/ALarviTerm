@@ -1,7 +1,9 @@
 //! Terminal real: un widget VTE cuyo PTY ejecuta el comando de conexión que
 //! entrega el backend. No hay emulación propia.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -55,6 +57,7 @@ pub fn spawn(
     terminal.set_allow_hyperlink(true);
 
     install_keys(&terminal);
+    install_links(&terminal);
     terminal.connect_child_exited(move |terminal, _status| on_exit(terminal));
 
     let argv: Vec<&str> = attach.argv.iter().map(String::as_str).collect();
@@ -77,6 +80,76 @@ pub fn spawn(
         },
     );
     terminal
+}
+
+/// Direcciones que se reconocen en el texto del terminal. No acaban en un
+/// signo de puntuación, que casi siempre es de la frase y no del enlace.
+const LINK_PATTERN: &str = r"(?:https?://|mailto:)[\w\-.~:/?#\[\]@!$&'()*+,;=%]*[\w\-~/#@$&*+=%]";
+
+/// Solo se abren direcciones de la red y de correo, vengan del texto o de un
+/// enlace que el programa haya marcado como tal.
+fn openable(link: &str) -> bool {
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| link.len() > scheme.len() && link[..scheme.len()].eq_ignore_ascii_case(scheme))
+}
+
+fn link_at(terminal: &vte::Terminal, x: f64, y: f64) -> Option<String> {
+    terminal
+        .check_hyperlink_at(x, y)
+        .or_else(|| terminal.check_match_at(x, y).0)
+        .map(String::from)
+        .filter(|link| openable(link))
+}
+
+/// Los enlaces se comportan como en una página: mano al pasar por encima y
+/// un clic los abre. Con Mayús el clic sigue siendo del programa, para poder
+/// seleccionar texto que empieza en un enlace.
+fn install_links(terminal: &vte::Terminal) {
+    // De PCRE2: varias líneas, texto en UTF-8 y clases de caracteres Unicode.
+    const FLAGS: u32 = 0x0000_0400 | 0x0008_0000 | 0x0002_0000;
+    match vte::Regex::for_match(LINK_PATTERN, FLAGS) {
+        Ok(regex) => {
+            let tag = terminal.match_add_regex(&regex, 0);
+            terminal.match_set_cursor_name(tag, "pointer");
+        }
+        Err(e) => log::warn!("no se pudo preparar la detección de enlaces: {e}"),
+    }
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let pressed: Rc<RefCell<Option<String>>> = Rc::default();
+    let weak = terminal.downgrade();
+    let held = pressed.clone();
+    click.connect_pressed(move |gesture, presses, x, y| {
+        let shift = gesture.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
+        let link = weak
+            .upgrade()
+            .filter(|_| presses == 1 && !shift)
+            .and_then(|terminal| link_at(&terminal, x, y));
+        if link.is_some() {
+            // El clic es del enlace: no llega al programa del terminal.
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        }
+        *held.borrow_mut() = link;
+    });
+    let weak = terminal.downgrade();
+    click.connect_released(move |_, _, x, y| {
+        let Some(link) = pressed.borrow_mut().take() else { return };
+        let Some(terminal) = weak.upgrade() else { return };
+        // Soltar fuera del enlace lo cancela, como en un botón.
+        if link_at(&terminal, x, y).as_deref() != Some(link.as_str()) {
+            return;
+        }
+        let window = terminal.root().and_downcast::<gtk::Window>();
+        gtk::UriLauncher::new(&link).launch(window.as_ref(), gio::Cancellable::NONE, |result| {
+            if let Err(e) = result {
+                log::warn!("no se pudo abrir el enlace: {e}");
+            }
+        });
+    });
+    terminal.add_controller(click);
 }
 
 fn install_keys(terminal: &vte::Terminal) {

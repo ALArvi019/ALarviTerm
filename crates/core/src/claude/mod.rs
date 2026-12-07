@@ -6,4 +6,4 @@ pub mod detection;
 pub mod launcher;
 
 pub use detection::{detect, AuthHint, ClaudeInstall};
-pub use launcher::{build_argv, Resume};
+pub use launcher::{build_argv, build_first_argv, Resume};

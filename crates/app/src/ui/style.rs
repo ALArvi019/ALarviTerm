@@ -92,6 +92,12 @@ headerbar {
 .mt-sidebar row.mt-session:selected {
   background-color: rgba(122, 168, 255, 0.14);
 }
+.mt-sidebar row.mt-session.mt-marked {
+  background-color: rgba(122, 168, 255, 0.24);
+}
+.mt-sidebar list.mt-marking row.mt-session:selected:not(.mt-marked) {
+  background: none;
+}
 .mt-sidebar row.mt-group {
   padding: 4px 8px;
   margin-top: 8px;

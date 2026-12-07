@@ -2,7 +2,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::backend::{BackendSession, LaunchSpec, Liveness, SessionBackend};
-use crate::claude::{build_argv, Resume};
+use crate::claude::{build_first_argv, Resume};
 use crate::model::{Group, NewSession, Project, Session, SessionKind};
 use crate::monitor::{AgentState, StateStore, LAUNCH_ENV, STATE_DIR_ENV};
 use crate::persistence::Database;
@@ -204,7 +204,7 @@ impl SessionManager {
             archived: false,
             profile: None,
         };
-        let spec = self.launch_spec(&session, &resume)?;
+        let spec = self.launch_spec(&session, &resume, new.prompt.as_deref())?;
         self.backend.create_session(&spec)?;
         if let Err(e) = self.db.insert_session(&session) {
             // Sin registro en la base de datos el proceso quedaría huérfano.
@@ -234,7 +234,7 @@ impl SessionManager {
                 .unwrap_or(Resume::ContinueLatest),
             other => other,
         };
-        let spec = self.launch_spec(&session, &resume)?;
+        let spec = self.launch_spec(&session, &resume, None)?;
         self.backend.kill_session(&session.backend_id)?;
         self.backend.create_session(&spec)
     }
@@ -387,7 +387,7 @@ impl SessionManager {
         Ok(orphans.len())
     }
 
-    fn launch_spec(&self, session: &Session, resume: &Resume) -> Result<LaunchSpec> {
+    fn launch_spec(&self, session: &Session, resume: &Resume, prompt: Option<&str>) -> Result<LaunchSpec> {
         let settings = self.monitor.as_ref().map(|m| m.settings.as_path());
         // El proyecto aporta variables y comando de inicio. Se leen en cada
         // lanzamiento, así que editar el proyecto vale para el siguiente.
@@ -397,13 +397,14 @@ impl SessionManager {
         };
         let startup = project.as_ref().map(|p| p.startup.as_str());
         let account = project.as_ref().map(|p| p.account.clone()).filter(|a| !a.is_empty());
-        let argv = build_argv(
+        let argv = build_first_argv(
             session,
             self.claude.as_deref(),
             &self.shell,
             resume,
             settings,
             startup,
+            prompt,
         )?;
         // Las variables de la sesión mandan sobre las del proyecto.
         let mut env: Vec<(String, String)> = project
@@ -559,6 +560,7 @@ mod tests {
             env: vec![("FOO".into(), "bar".into())],
             project_id: None,
             resume: None,
+            prompt: None,
         }
     }
 

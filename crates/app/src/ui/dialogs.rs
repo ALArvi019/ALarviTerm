@@ -332,6 +332,7 @@ pub fn new_session(
                             .and_then(|i| projects.get(i))
                             .map(|p| p.id),
                         resume: None,
+                        prompt: None,
                     })
                 });
             match result {

@@ -98,6 +98,10 @@ pub struct Sidebar {
     /// Lo último que se pintó de los complementos, para no rehacer las filas
     /// cuando un refresco no trae nada nuevo. Vacío tras `rebuild`.
     shown: RefCell<Option<HashMap<String, Vec<RowExtra>>>>,
+    /// Sesiones marcadas para actuar sobre todas a la vez.
+    marked: RefCell<Vec<String>>,
+    /// Sesión desde la que Mayús extiende la marca.
+    anchor: RefCell<Option<String>>,
 }
 
 /// Qué hace la ventana con lo que ocurre en el buscador.
@@ -207,6 +211,8 @@ impl Sidebar {
             empty_hint: RefCell::new(String::new()),
             timers: RefCell::new(Vec::new()),
             shown: RefCell::new(None),
+            marked: RefCell::new(Vec::new()),
+            anchor: RefCell::new(None),
         }
     }
 
@@ -448,6 +454,9 @@ impl Sidebar {
         *self.summaries.borrow_mut() = summaries;
         self.update_summaries(snapshot);
         self.list.select_row(selected_row.as_ref());
+        // Las filas son nuevas: la marca sigue en las sesiones que quedan a la vista.
+        self.marked.borrow_mut().retain(|id| self.rows.borrow().contains_key(id));
+        self.paint_marks();
     }
 
     /// Pone en cada grupo plegado el estado de lo que tiene dentro: así se ve
@@ -573,6 +582,75 @@ impl Sidebar {
 
     pub fn visible_sessions(&self) -> Vec<String> {
         self.order.borrow().clone()
+    }
+
+    /// Sesiones marcadas, en el orden en que se ven.
+    pub fn marked(&self) -> Vec<String> {
+        let marked = self.marked.borrow();
+        self.order.borrow().iter().filter(|id| marked.contains(id)).cloned().collect()
+    }
+
+    /// Sesión de la fila elegida en la lista, la que está abierta.
+    fn current(&self) -> Option<String> {
+        match self.list.selected_row().as_ref().and_then(row_target) {
+            Some(RowTarget::Session(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Mayús y clic: marca el tramo que va desde la última sesión tocada, o
+    /// desde la abierta, hasta esta.
+    pub fn mark_until(&self, id: &str) {
+        let from = self.anchor.borrow().clone().or_else(|| self.current());
+        let from = from.unwrap_or_else(|| id.to_string());
+        *self.marked.borrow_mut() = span(&self.order.borrow(), &from, id);
+        *self.anchor.borrow_mut() = Some(from);
+        self.paint_marks();
+    }
+
+    /// Ctrl y clic: añade la sesión a las marcadas o la quita. La primera vez
+    /// la abierta entra también, que es de la que parte el usuario.
+    pub fn toggle_mark(&self, id: &str) {
+        {
+            let mut marked = self.marked.borrow_mut();
+            if marked.is_empty() {
+                marked.extend(self.current());
+            }
+            match marked.iter().position(|m| m == id) {
+                Some(index) => {
+                    marked.remove(index);
+                }
+                None => marked.push(id.to_string()),
+            }
+        }
+        *self.anchor.borrow_mut() = Some(id.to_string());
+        self.paint_marks();
+    }
+
+    pub fn clear_marks(&self) {
+        self.anchor.borrow_mut().take();
+        if self.marked.borrow().is_empty() {
+            return;
+        }
+        self.marked.borrow_mut().clear();
+        self.paint_marks();
+    }
+
+    fn paint_marks(&self) {
+        let marked = self.marked.borrow();
+        for (id, entry) in self.rows.borrow().iter() {
+            if marked.contains(id) {
+                entry.row.add_css_class("mt-marked");
+            } else {
+                entry.row.remove_css_class("mt-marked");
+            }
+        }
+        // Con marcas a la vista, la fila abierta solo destaca si está entre ellas.
+        if marked.is_empty() {
+            self.list.remove_css_class("mt-marking");
+        } else {
+            self.list.add_css_class("mt-marking");
+        }
     }
 
     /// Fila bajo la coordenada vertical dada, relativa a la lista.
@@ -893,6 +971,17 @@ fn plugin_button(button: &RowButton) -> gtk::Button {
     widget
 }
 
+/// Sesiones entre dos dadas, las dos incluidas, en el orden de la lista. Si la
+/// de partida ya no está a la vista, solo la de llegada.
+fn span(order: &[String], from: &str, to: &str) -> Vec<String> {
+    let at = |id: &str| order.iter().position(|o| o == id);
+    match (at(from), at(to)) {
+        (Some(a), Some(b)) => order[a.min(b)..=a.max(b)].to_vec(),
+        (None, Some(b)) => vec![order[b].clone()],
+        _ => Vec::new(),
+    }
+}
+
 fn tone_class(tone: Tone) -> Option<&'static str> {
     match tone {
         Tone::Normal => None,
@@ -944,6 +1033,16 @@ mod tests {
             slot: slot.into(),
             target: String::new(),
         }
+    }
+
+    #[test]
+    fn a_span_covers_both_ends_in_list_order() {
+        let order: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(span(&order, "b", "d"), ["b", "c", "d"]);
+        assert_eq!(span(&order, "d", "b"), ["b", "c", "d"]);
+        assert_eq!(span(&order, "c", "c"), ["c"]);
+        assert_eq!(span(&order, "gone", "c"), ["c"]);
+        assert!(span(&order, "a", "gone").is_empty());
     }
 
     #[test]

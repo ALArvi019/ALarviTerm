@@ -73,6 +73,9 @@ pub struct NewSession {
     pub project_id: Option<i64>,
     /// Conversación de Claude Code ya existente con la que arranca la sesión.
     pub resume: Option<String>,
+    /// Texto con el que empieza una conversación nueva de Claude Code. Solo
+    /// vale para el primer arranque: no se guarda ni se repite al relanzar.
+    pub prompt: Option<String>,
 }
 
 /// Colores disponibles para un proyecto: identificador, nombre y valor.
