@@ -100,7 +100,8 @@ pub struct AgentState {
     pub phase: Phase,
     /// Herramienta en ejecución o pendiente de permiso.
     pub tool: Option<String>,
-    /// Texto del aviso de Claude Code, o el origen de una compactación.
+    /// Texto del aviso de Claude Code, o el origen de una compactación:
+    /// `auto`, `manual`, o `idle` si la sesión estaba parada.
     pub message: Option<String>,
     /// Desde cuándo está en esta fase.
     pub since: i64,
@@ -200,7 +201,8 @@ pub fn apply_event(previous: Option<&AgentState>, event: &Value, now: i64) -> Op
     }
     let (phase, tool, message) = match name {
         "SessionStart" => {
-            // Tras una compactación automática Claude sigue con su turno.
+            // Tras una compactación automática a mitad de turno Claude sigue
+            // con él. Si compactó estando parada, sigue parada.
             let resumed_turn = text_field(event, "source").as_deref() == Some("compact")
                 && previous.is_some_and(|p| {
                     p.phase == Phase::Compacting && p.message.as_deref() == Some("auto")
@@ -224,7 +226,13 @@ pub fn apply_event(previous: Option<&AgentState>, event: &Value, now: i64) -> Op
             }
         }
         "Stop" => (Phase::Waiting, None, None),
-        "PreCompact" => (Phase::Compacting, None, text_field(event, "trigger")),
+        "PreCompact" => {
+            // Claude Code también compacta por su cuenta con la sesión parada,
+            // y entonces no hay turno que seguir al acabar.
+            let idle = previous.is_some_and(|p| matches!(p.phase, Phase::Waiting | Phase::Ready | Phase::Ended));
+            let trigger = if idle { Some("idle".to_string()) } else { text_field(event, "trigger") };
+            (Phase::Compacting, None, trigger)
+        }
         "SessionEnd" => (Phase::Ended, None, text_field(event, "reason")),
         _ => return None,
     };
@@ -588,6 +596,20 @@ mod tests {
 
         let manual = run(&[event("PreCompact", json!({"trigger": "manual"}))]).expect("estado");
         let after = apply_event(Some(&manual), &event("SessionStart", json!({"source": "compact"})), 500)
+            .expect("estado");
+        assert_eq!(after.phase, Phase::Ready);
+    }
+
+    #[test]
+    fn compaction_while_idle_does_not_leave_the_session_working() {
+        let idle = run(&[
+            event("UserPromptSubmit", json!({})),
+            event("Stop", json!({})),
+            event("PreCompact", json!({"trigger": "auto"})),
+        ])
+        .expect("estado");
+        assert_eq!(idle.phase, Phase::Compacting);
+        let after = apply_event(Some(&idle), &event("SessionStart", json!({"source": "compact"})), 500)
             .expect("estado");
         assert_eq!(after.phase, Phase::Ready);
     }

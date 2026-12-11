@@ -54,6 +54,7 @@ Todos los cambios relevantes de ALarviTerm se anotan aquí. El formato sigue [Ke
 
 ### Corregido
 
+* Una sesión parada que Claude Code compactaba por su cuenta se quedaba marcada como Pensando hasta el siguiente mensaje. Ahora vuelve a Lista al terminar la compactación.
 * Un menú contextual abierto sobre una fila o una pestaña que se redibujaba podía cerrar la aplicación.
 * Los colores de Claude Code se veían reducidos a 256 dentro de la aplicación. Ahora las sesiones reciben color de 24 bits.
 * Cierre inesperado al retirar un terminal mientras su proceso terminaba.
